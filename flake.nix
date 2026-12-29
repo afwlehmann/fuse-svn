@@ -26,7 +26,15 @@
       cargoPackage = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
     in
     {
+      # Home Manager module: programs.fuse-svn (see README).
+      homeManagerModules.default = import ./nix/home-manager-module.nix self;
+      homeModules.default = self.homeManagerModules.default;
+
       checks = forEachSystem (system: {
+        home-manager-module = import ./nix/home-manager-module-check.nix {
+          inherit self;
+          pkgs = pkgsFor system;
+        };
         pre-commit-check = git-hooks.lib.${system}.run {
           src = ./.;
           # Hook manager: git-hooks.nix (installed by the dev shell's shellHook, run in CI via

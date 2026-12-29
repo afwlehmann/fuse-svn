@@ -24,6 +24,11 @@ Read-only, lean FUSE filesystem for Subversion, in Rust. See `README.md` for beh
 - All repository access goes through `SvnBackend`; tests count `export` calls via a wrapper.
 - Eviction never touches directories with open file handles.
 
+## Home Manager module
+
+- `nix/home-manager-module.nix` (exported as `homeManagerModules.default`): typed options under `programs.fuse-svn`, one user service per mount; keep its options in sync with the CLI flags.
+- `nix/home-manager-module-check.nix` is the flake check: it evaluates the module against stub Home Manager options (no Home Manager input needed), including the duplicate-mount-point assertion.
+
 ## Release & versioning
 
 - The version lives only in `Cargo.toml`; `flake.nix` reads it. `man/fuse-svn.1` (`.TH` line) must match; a unit test enforces this and that every CLI option is documented.

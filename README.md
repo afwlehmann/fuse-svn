@@ -33,6 +33,29 @@ Unmount with Ctrl-C.
 - **Linux**: needs `fusermount3` (package `fuse3`).
 - **macOS 27+**: uses `fuser`'s experimental NFS backend; no macFUSE or kernel extension.
 
+## Home Manager
+
+The flake exports a module that runs each mount as a user service (systemd on Linux, launchd on
+macOS):
+
+```nix
+{
+  imports = [ fuse-svn.homeManagerModules.default ];
+  programs.fuse-svn = {
+    enable = true;
+    mounts.trunk = {
+      url = "https://svn.example.com/repo/trunk";
+      mountPoint = "/home/alice/svn/trunk";
+      evictAfter = "5m";
+      # passwordFile = "/run/user/1000/secrets/svn-password";
+    };
+  };
+}
+```
+
+Per mount: `url`, `mountPoint`, `revision`, `evictAfter`, `batchWindow`, `maxBatchBytes`, `cacheDir`,
+`username`, `passwordFile`, `trustServerCert`, `allowOther`.
+
 ## Limitations
 
 - Read-only; `svn:externals` are not followed.
