@@ -54,7 +54,11 @@ macOS):
 ```
 
 Per mount: `url`, `mountPoint`, `revision`, `evictAfter`, `batchWindow`, `maxBatchBytes`, `cacheDir`,
-`username`, `passwordFile`, `trustServerCert`, `allowOther`.
+`username`, `passwordFile`, `displayName`, `trustServerCert`, `allowOther`.
+
+On macOS, System Settings lists each agent under General, Login Items & Extensions by its
+executable's file name. The module therefore installs the launcher as `displayName`
+(default `fuse-svn Mount (<name>)`).
 
 ## Limitations
 

@@ -80,6 +80,10 @@ let
       valid.launchd.agents."fuse-svn-trunk";
 in
 assert failedAssertions valid == [ ];
+# macOS lists launch agents by executable name, so it must be the display name.
+assert
+  pkgs.stdenv.hostPlatform.isLinux
+  || lib.hasSuffix "/bin/fuse-svn Mount (trunk)" (lib.head unit.config.ProgramArguments);
 assert lib.length (failedAssertions clashing) == 1;
 pkgs.runCommand "fuse-svn-home-manager-module-check" { } ''
   # Interpolating the unit forces its evaluation.
