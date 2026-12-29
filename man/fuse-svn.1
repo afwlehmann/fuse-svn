@@ -1,0 +1,186 @@
+.TH FUSE-SVN 1 "2026-12-29" "fuse-svn 0.1.0" "User Commands"
+.SH NAME
+fuse-svn \- lean, read-only FUSE filesystem for Subversion
+.SH SYNOPSIS
+.B fuse-svn
+.RI [ OPTIONS ]
+.I URL
+.I MOUNTPOINT
+.SH DESCRIPTION
+.B fuse-svn
+mounts a Subversion repository location read-only.
+The complete recursive directory tree of one revision is visible immediately,
+but file content is fetched only when it is first read.
+.PP
+At mount time the revision is pinned (HEAD, unless
+.B \-\-revision
+is given) and the tree is read with a single
+.BR "svn list \-R" .
+Listing, stat and traversal therefore cost no content transfer.
+.PP
+The first read of a file fetches all files of its directory with one
+.BR "svn export" .
+If the next fetch happens in a sibling or child directory within
+.BR \-\-batch\-window ,
+the access pattern is taken to be a recursive scan
+.RB ( "grep \-r" ,
+.BR "cp \-r" ,
+.BR rsync )
+and the whole neighbourhood is fetched with a single export instead of one
+per directory, as long as it stays below
+.BR \-\-max\-batch\-bytes .
+Concurrent readers of one directory share a single fetch.
+.PP
+Fetched content is stored once, in the cache directory; the mount holds no
+data of its own.
+Directories without open files that have not been accessed for
+.B \-\-evict\-after
+are deleted from the cache.
+Names, sizes and attributes stay visible, and the next read fetches the
+directory again.
+.PP
+The cache belonging to a mount is cleared at start and removed when the
+filesystem is unmounted cleanly.
+.SH ARGUMENTS
+.TP
+.I URL
+Repository URL, including any sub-path, to mount.
+All schemes supported by the installed
+.BR svn (1)
+client can be used.
+.TP
+.I MOUNTPOINT
+Existing, empty directory to mount on.
+.SH OPTIONS
+.TP
+.BR \-r ", " \-\-revision " " \fIN\fR
+Revision to mount.
+Default: HEAD at mount time.
+The view never changes while mounted.
+.TP
+.BI \-\-evict\-after " DURATION"
+Free the cached content of directories idle for this long.
+Accepts values such as
+.BR 90s ,
+.B 10m
+or
+.BR 2h .
+.B 0s
+disables eviction.
+Default:
+.BR 10m .
+.TP
+.BI \-\-batch\-window " DURATION"
+Directory fetches closer together than this count as one recursive scan.
+Default:
+.BR 2s .
+.TP
+.BI \-\-max\-batch\-bytes " N"
+Largest subtree, in bytes of content not yet cached, that is fetched in one
+go when a recursive scan is detected.
+Default: 268435456 (256 MiB).
+.TP
+.BI \-\-cache\-dir " DIR"
+Directory for fetched content.
+Default:
+.IR $XDG_CACHE_HOME/fuse\-svn ,
+or
+.I ~/.cache/fuse\-svn
+if unset.
+.TP
+.BI \-\-username " NAME"
+Subversion user name.
+.TP
+.B \-\-password\-from\-stdin
+Read the Subversion password from the first line of standard input.
+It is passed to
+.BR svn (1)
+via its standard input and never appears on a command line.
+.TP
+.B \-\-trust\-server\-cert
+Accept untrusted server certificates.
+.TP
+.B \-\-allow\-other
+Allow users other than the one running
+.B fuse-svn
+to access the mount.
+.TP
+.BR \-h ", " \-\-help
+Print a short help text.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH ENVIRONMENT
+.TP
+.B FUSE_SVN_CACHE_DIR
+Default for
+.BR \-\-cache\-dir .
+.TP
+.B RUST_LOG
+Log filter, for example
+.B debug
+or
+.BR fuse_svn=debug .
+Default:
+.BR info .
+.TP
+.B XDG_CACHE_HOME
+Base of the default cache directory.
+.SH FILES
+.TP
+.I $XDG_CACHE_HOME/fuse\-svn/<uuid>/<location>/r<revision>/
+Cached file content of one mount.
+.SH EXAMPLES
+Mount trunk at HEAD and free idle directories after five minutes:
+.PP
+.RS
+.nf
+fuse\-svn \-\-evict\-after 5m https://svn.example.com/repo/trunk /mnt/trunk
+.fi
+.RE
+.PP
+Mount a fixed revision and read the password from a file:
+.PP
+.RS
+.nf
+fuse\-svn \-r 1234 \-\-username alice \-\-password\-from\-stdin \e
+    https://svn.example.com/repo /mnt/r1234 < ~/.svn\-password
+.fi
+.RE
+.PP
+Unmount with Ctrl\-C in the foreground process, or:
+.PP
+.RS
+.nf
+fusermount3 \-u /mnt/trunk    # Linux
+umount /mnt/trunk            # macOS
+.fi
+.RE
+.SH PLATFORMS
+On Linux the
+.BR fusermount3 (1)
+helper from the
+.B fuse3
+package is required.
+On macOS 27 or later the experimental NFS backend of the
+.B fuser
+library is used; neither macFUSE nor a kernel extension is needed.
+.SH LIMITATIONS
+The filesystem is read-only.
+.B svn:externals
+are not followed.
+.B svn:eol-style
+values other than LF can make the size of a file on disk differ from the
+size recorded in the repository; keyword expansion is disabled so that
+sizes stay exact.
+A file larger than
+.B \-\-max\-batch\-bytes
+is still fetched together with the other files of its directory.
+.SH EXIT STATUS
+.B 0
+after a clean unmount,
+non-zero if the repository cannot be queried or the mount fails.
+.SH SEE ALSO
+.BR svn (1),
+.BR fusermount3 (1),
+.BR mount_nfs (8)

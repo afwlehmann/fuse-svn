@@ -1,0 +1,9 @@
+/target
+result
+.pre-commit-config.yaml
+
+# agent configuration
+.opencode/
+.claude/
+opencode.json
+opencode.jsonc
