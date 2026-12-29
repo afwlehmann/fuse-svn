@@ -1,64 +1,53 @@
 # fuse-svn
 
-A lean, read-only FUSE filesystem for Subversion.
-
-The complete recursive tree of a revision is visible immediately (`ls -R`, `find`, `stat`
-cost one `svn list`), but file *content* is only fetched when something reads it.
+A lean, read-only FUSE filesystem for Subversion. The whole tree of a revision is visible
+immediately (`ls -R`, `find`, `stat` cost one `svn list`); file content is fetched only when read,
+a directory at a time, and freed again when idle.
 
 ```
 fuse-svn [OPTIONS] <URL> <MOUNTPOINT>
-fuse-svn https://svn.example.com/repo/trunk /mnt/trunk --evict-after 5m
+fuse-svn --evict-after 5m https://svn.example.com/repo/trunk /mnt/trunk
 ```
 
-| Option | Default | Meaning |
-|---|---|---|
-| `-r, --revision N` | HEAD at mount | Revision to mount. The view never changes while mounted. |
-| `--evict-after DUR` | `10m` | Free cached content of directories idle this long (`0s` disables). |
-| `--batch-window DUR` | `2s` | Directory fetches closer together than this count as a recursive scan. |
-| `--max-batch-bytes N` | 256 MiB | Largest subtree fetched in one go for a recursive scan. |
-| `--cache-dir DIR` | `~/.cache/fuse-svn` | Where fetched content lives (`FUSE_SVN_CACHE_DIR`). |
-| `--username`, `--password-from-stdin`, `--trust-server-cert` | | Passed to `svn` (always `--non-interactive`). |
+Main options: `-r/--revision` (default HEAD), `--evict-after` (default `10m`, `0s` disables),
+`--cache-dir`, `--username`, `--password-from-stdin`. See `man fuse-svn` for all of them.
+Unmount with Ctrl-C.
 
-Log level via `RUST_LOG` (default `info`). Unmount with Ctrl-C (or `umount`/`fusermount -u`).
+## Architecture
 
-## How it works
+![Architecture of fuse-svn](docs/architecture.drawio.png)
 
-- **Pinned revision**: HEAD is resolved once; everything reads `URL@REV`, so cached content
-  is immutable and never needs invalidation.
-- **Metadata**: `svn list -R --xml` plus `svn propget -R` (`svn:executable`, `svn:special`)
-  build an in-memory tree. No content is transferred.
-- **Batching**: the first read of any file runs *one* `svn export --depth files` for its whole
-  directory. If the next fetch hits a sibling or child directory within `--batch-window`
-  (what `grep -r`, `cp -r`, `rsync` do), the fetch is escalated to the whole neighbourhood as
-  a single `svn export --depth infinity`. Concurrent readers of one directory wait for the
-  same fetch.
-- **Cache and eviction**: content is stored once, in the cache directory (the mount itself
-  holds no data). Directories without open files that were not accessed for `--evict-after`
-  are deleted from the cache; metadata stays, so the tree remains browsable and the next read
-  re-fetches. The cache of a mount is wiped on start and removed on clean unmount.
+- **Pinned revision**: HEAD is resolved once and everything reads `URL@REV`, so cached content
+  never needs invalidation.
+- **Batching**: the first read in a directory runs one `svn export` for all its files. Fetches in
+  neighbouring directories within `--batch-window` (`grep -r`, `cp -r`) escalate to one export
+  of the whole subtree. Concurrent readers share a fetch.
+- **Eviction**: content is stored once, in the cache directory. Directories without open files
+  and idle for `--evict-after` are deleted from the cache; the tree stays browsable and the next
+  read fetches again.
 
 ## Platforms
 
 - **Linux**: needs `fusermount3` (package `fuse3`).
-- **macOS 27+**: uses `fuser`'s experimental NFS backend, so neither macFUSE nor a kernel
-  extension is needed. (Older macOS: not supported by this build.)
+- **macOS 27+**: uses `fuser`'s experimental NFS backend; no macFUSE or kernel extension.
 
 ## Limitations
 
-- Read-only.
-- `svn export` applies `svn:eol-style`; for non-LF styles the file size on disk can differ
-  from the repository size. Keyword expansion is disabled to keep sizes exact.
-- `svn:externals` are not followed.
-- A file larger than `--max-batch-bytes` is still fetched together with its directory siblings.
+- Read-only; `svn:externals` are not followed.
+- Files with a non-LF `svn:eol-style` can differ in size from the repository.
+- A file larger than `--max-batch-bytes` is still fetched with its directory siblings.
 
 ## Development
 
+Run every development command through the Nix dev shell by prefixing it with `nix develop -c`.
+The shell provides the pinned toolchain, `svn`/`svnadmin` and the git hooks (installed on entry),
+so local runs match CI.
+
 ```
-nix develop            # rust toolchain, svn, hooks
-cargo test             # unit tests + integration tests against a local svnadmin repo
-cargo clippy --all-targets
+nix develop -c cargo build
+nix develop -c cargo test      # unit tests and integration tests (local svnadmin repo)
+nix develop -c cargo clippy --all-targets
+nix develop -c git commit      # hooks: formatting, secret scan, Conventional Commits
 ```
 
-Integration tests (`tests/store.rs`) count `svn export` calls to verify that listing costs no
-content fetches, that files of one directory share one fetch, that recursive scans are
-batched, and that idle directories are evicted.
+`nix develop` alone opens an interactive shell.
