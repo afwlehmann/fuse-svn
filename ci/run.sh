@@ -2,8 +2,9 @@
 # Shared CI steps. Linux runs this inside the pinned nixos/nix image, macOS directly.
 # Required: NIX_CACHE_DIR, a local file:// binary cache for the dev shell closure (restored
 # from / saved to GitHub's actions/cache by the workflow; never uploaded anywhere else).
+# Must also work with macOS's bash 3.2 (no inherit_errexit, no mapfile).
 set -euo pipefail
-shopt -s inherit_errexit
+shopt -s inherit_errexit 2>/dev/null || true
 
 : "${NIX_CACHE_DIR:?NIX_CACHE_DIR must be set}"
 export NIX_CONFIG=$'experimental-features = nix-command flakes\naccept-flake-config = false'
@@ -19,9 +20,11 @@ if [ -d "${NIX_CACHE_DIR}/nar" ]; then
     "$(nix eval --raw --impure --expr "${shell}.outPath")" ||
     echo "cache restore failed, rebuilding"
 fi
-mapfile -t shell_paths < <(nix build --no-link --print-out-paths --impure --expr "${shell}")
+shell_paths="$(nix build --no-link --print-out-paths --impure --expr "${shell}")"
 if [ ! -d "${NIX_CACHE_DIR}/nar" ]; then
-  nix copy --to "file://${NIX_CACHE_DIR}" "${shell_paths[@]}"
+  # Word splitting is intended: one store path per line, none contain whitespace.
+  # shellcheck disable=SC2086
+  nix copy --to "file://${NIX_CACHE_DIR}" ${shell_paths}
 fi
 echo "::endgroup::"
 
