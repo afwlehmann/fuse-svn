@@ -1,5 +1,7 @@
 # fuse-svn
 
+[![CI](https://github.com/afwlehmann/fuse-svn/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/afwlehmann/fuse-svn/actions/workflows/ci.yml?query=branch%3Amain)
+
 A lean, read-only FUSE filesystem for Subversion. The whole tree of a revision is visible
 immediately (`ls -R`, `find`, `stat` cost one `svn list`); file content is fetched only when read,
 a directory at a time, and freed again when idle.
