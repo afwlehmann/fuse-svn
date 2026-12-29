@@ -1,12 +1,13 @@
-# Everything runs through the Nix dev shell (`nix develop -c`), the same commands as local
-# development.
+# All checks live in ci/run.sh and run through the Nix dev shell (`nix develop -c`).
 #
 # Environment:
-#   - Linux: job container is the official nixos/nix image, pinned by digest (tag in comment).
+#   - Linux: the official nixos/nix image, pinned by digest, started with `docker run`
+#     (GitHub's JavaScript actions cannot run inside a nixos/nix job container, so checkout and
+#     caching stay on the host and only ci/run.sh runs in the image).
 #   - macOS: containers are unavailable on macOS runners, so Nix is installed at job start.
 # Caching (GitHub-native actions/cache only, nothing leaves GitHub):
-#   - Nix: the dev-shell closure is exported to a local file:// binary cache and restored from it.
-#     Key = flake.lock/flake.nix hash + Nix version + image digest. Missing cache = just slower.
+#   - Nix: the dev-shell closure is kept in a local file:// binary cache directory.
+#     Key = flake.lock/flake.nix hash + Nix version + image digest. A miss only means slower.
 #   - Cargo: registry + target, keyed on Cargo.lock.
 # The integration tests use a local svnadmin repository and need no FUSE mount.
 name: CI
@@ -26,16 +27,11 @@ concurrency:
 
 env:
   NIX_VERSION: "2.36.1"
-  NIX_CONFIG: |
-    experimental-features = nix-command flakes
-    accept-flake-config = false
 
 jobs:
   test:
     name: test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    # Empty on macOS: no container there.
-    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -43,11 +39,11 @@ jobs:
           - name: linux
             os: ubuntu-latest
             # nixos/nix:2.36.1 (multi-arch index digest)
-            container: nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
+            image: nixos/nix@sha256:c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
             image_id: c6d705b3a31501522d4492c4c136d785618a593ea0f30a6be1cbf3e5d8e0fc90
           - name: macos
             os: macos-latest
-            container: ""
+            image: ""
             image_id: none
     steps:
       - uses: actions/checkout@v4
@@ -59,32 +55,12 @@ jobs:
         uses: cachix/install-nix-action@v31
         with:
           install_url: https://releases.nixos.org/nix/nix-${{ env.NIX_VERSION }}/install
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-            accept-flake-config = false
-
-      - name: Allow git to read the checkout (container runs as another user)
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Nix store cache
-        id: nix-cache
         uses: actions/cache@v4
         with:
           path: ~/nix-cache
           key: nix-${{ matrix.name }}-${{ env.NIX_VERSION }}-${{ matrix.image_id }}-${{ hashFiles('flake.lock', 'flake.nix') }}
-
-      - name: Restore dev shell closure
-        if: steps.nix-cache.outputs.cache-hit == 'true'
-        run: |
-          shell="$(nix eval --raw --impure --expr 'let f = builtins.getFlake (toString ./.); in f.devShells.${builtins.currentSystem}.default.outPath')"
-          nix copy --no-check-sigs --from "file://$HOME/nix-cache" "$shell" || echo "cache restore failed, rebuilding"
-
-      - name: Build dev shell
-        run: nix build --no-link --print-out-paths --impure --expr 'let f = builtins.getFlake (toString ./.); in f.devShells.${builtins.currentSystem}.default' | tee "$RUNNER_TEMP/devshell-paths"
-
-      - name: Save dev shell closure
-        if: steps.nix-cache.outputs.cache-hit != 'true'
-        run: nix copy --to "file://$HOME/nix-cache" $(cat "$RUNNER_TEMP/devshell-paths")
 
       - name: Cargo cache
         uses: actions/cache@v4
@@ -96,21 +72,21 @@ jobs:
           key: cargo-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'flake.lock') }}
           restore-keys: cargo-${{ matrix.name }}-
 
-      - name: Flake evaluates
-        run: nix flake check --no-build
+      - name: Checks (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          mkdir -p "$HOME/nix-cache"
+          NIX_CACHE_DIR="$HOME/nix-cache" bash ci/run.sh
 
-      - name: Hooks incl. secret scan (ripsecrets), nixfmt, rustfmt
-        run: nix develop -c pre-commit run --all-files --show-diff-on-failure
-
-      - name: Conventional commits (pull requests)
-        if: github.event_name == 'pull_request'
-        run: nix develop -c convco check "origin/${{ github.base_ref }}..HEAD"
-
-      - name: Clippy
-        run: nix develop -c cargo clippy --all-targets -- -D warnings
-
-      - name: Tests
-        run: nix develop -c cargo test
-
-      - name: Package builds
-        run: nix build
+      - name: Checks (Linux, pinned nixos/nix image)
+        if: matrix.name == 'linux'
+        run: |
+          mkdir -p "$HOME/nix-cache" "$HOME/.cargo/registry" "$HOME/.cargo/git"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -v "$HOME/nix-cache:/nix-cache" \
+            -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+            -v "$HOME/.cargo/git:/root/.cargo/git" \
+            -e NIX_CACHE_DIR=/nix-cache \
+            -e GITHUB_EVENT_NAME -e GITHUB_BASE_REF \
+            "${{ matrix.image }}" bash ci/run.sh
