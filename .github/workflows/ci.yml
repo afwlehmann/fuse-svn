@@ -52,7 +52,7 @@ jobs:
 
       - name: Install Nix (macOS)
         if: matrix.name == 'macos'
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v32
         with:
           install_url: https://releases.nixos.org/nix/nix-${{ env.NIX_VERSION }}/install
 
