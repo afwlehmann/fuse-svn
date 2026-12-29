@@ -46,7 +46,7 @@ jobs:
             image: ""
             image_id: none
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # full history for the commit message check
 
