@@ -231,6 +231,15 @@ struct XmlRepository {
 
 pub fn parse_info(xml: &str) -> Result<RepoInfo> {
     let info: XmlInfo = quick_xml::de::from_str(xml).context("cannot parse `svn info` output")?;
+    let uuid = &info.entry.repository.uuid;
+    if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        bail!("invalid repository UUID {uuid:?}");
+    }
+    // `relative_url` becomes part of the cache path, so it must not climb out of it.
+    let relative = info.entry.relative_url.trim_start_matches("^/");
+    if relative.split('/').any(|c| c == "." || c == "..") {
+        bail!("invalid relative URL {:?}", info.entry.relative_url);
+    }
     Ok(RepoInfo {
         uuid: info.entry.repository.uuid,
         relative_url: info.entry.relative_url,
@@ -275,6 +284,9 @@ pub fn parse_list(xml: &str) -> Result<Vec<ListEntry>> {
                 "dir" => EntryKind::Dir,
                 other => bail!("unknown entry kind {other:?} for {}", e.name),
             };
+            if e.name.is_empty() || e.name.split('/').any(|c| matches!(c, "" | "." | "..")) {
+                bail!("invalid entry name {:?}", e.name);
+            }
             let mtime = e
                 .commit
                 .and_then(|c| c.date)
@@ -393,6 +405,30 @@ mod tests {
                 revision: 17
             }
         );
+    }
+
+    #[test]
+    fn rejects_hostile_info() {
+        let info = |uuid: &str, rel: &str| {
+            format!(
+                "<info><entry kind=\"dir\" path=\"t\" revision=\"1\"><url>file:///r</url>\
+<relative-url>{rel}</relative-url>\
+<repository><root>file:///r</root><uuid>{uuid}</uuid></repository></entry></info>"
+            )
+        };
+        assert!(parse_info(&info("../../x", "^/trunk")).is_err());
+        assert!(parse_info(&info("", "^/trunk")).is_err());
+        assert!(parse_info(&info("abc-123", "^/../x")).is_err());
+    }
+
+    #[test]
+    fn rejects_traversing_entry_names() {
+        for name in ["..", "a/../b", "", "./a", "a//b"] {
+            let xml = format!(
+                "<lists><list path=\"x\"><entry kind=\"file\"><name>{name}</name><size>1</size></entry></list></lists>"
+            );
+            assert!(parse_list(&xml).is_err(), "{name:?} accepted");
+        }
     }
 
     #[test]

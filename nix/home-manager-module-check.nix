@@ -71,6 +71,27 @@ let
     };
   };
 
+  sameName = evaluate {
+    a = {
+      url = "https://svn.example.com/a";
+      mountPoint = "/home/test/a";
+      displayName = "Company SVN";
+    };
+    b = {
+      url = "https://svn.example.com/b";
+      mountPoint = "/home/test/b";
+      displayName = "Company SVN";
+    };
+  };
+
+  custom = evaluate {
+    docs = {
+      url = "https://svn.example.com/docs";
+      mountPoint = "/home/test/docs";
+      displayName = "Team Docs (read-only)";
+    };
+  };
+
   failedAssertions = config: lib.filter (a: !a.assertion) config.assertions;
 
   unit =
@@ -78,8 +99,21 @@ let
       valid.systemd.user.services."fuse-svn-trunk"
     else
       valid.launchd.agents."fuse-svn-trunk";
+  customUnit =
+    if pkgs.stdenv.hostPlatform.isLinux then
+      custom.systemd.user.services."fuse-svn-docs"
+    else
+      custom.launchd.agents."fuse-svn-docs";
 in
 assert failedAssertions valid == [ ];
+assert failedAssertions custom == [ ];
+assert
+  pkgs.stdenv.hostPlatform.isLinux
+  || lib.hasSuffix "/bin/Team Docs (read-only)" (lib.head customUnit.config.ProgramArguments);
+assert pkgs.stdenv.hostPlatform.isLinux || lib.length (failedAssertions sameName) == 1;
+assert
+  pkgs.stdenv.hostPlatform.isDarwin
+  || lib.hasSuffix "-fuse-svn-docs/bin/fuse-svn-docs" customUnit.Service.ExecStart;
 # macOS lists launch agents by executable name, so it must be the display name.
 assert
   pkgs.stdenv.hostPlatform.isLinux
@@ -87,5 +121,12 @@ assert
 assert lib.length (failedAssertions clashing) == 1;
 pkgs.runCommand "fuse-svn-home-manager-module-check" { } ''
   # Interpolating the unit forces its evaluation.
-  echo ${lib.escapeShellArg (builtins.toJSON unit)} > "$out"
+  echo ${
+    lib.escapeShellArg (
+      builtins.toJSON [
+        unit
+        customUnit
+      ]
+    )
+  } > "$out"
 ''
