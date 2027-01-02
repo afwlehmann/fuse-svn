@@ -9,7 +9,8 @@
 #   - Nix: the dev-shell closure is kept in a local file:// binary cache directory.
 #     Key = flake.lock/flake.nix hash + Nix version + image digest. A miss only means slower.
 #   - Cargo: registry + target, keyed on Cargo.lock.
-# The integration tests use a local svnadmin repository and need no FUSE mount.
+# The integration tests use a local svnadmin repository. Those with real mounts (tests/mount.rs) run
+# on Linux; ci/run.sh skips them with a warning on macOS runners older than macOS 27.
 name: CI
 
 on:
@@ -78,11 +79,16 @@ jobs:
           mkdir -p "$HOME/nix-cache"
           NIX_CACHE_DIR="$HOME/nix-cache" bash ci/run.sh
 
+      # Real mounts need the FUSE device, CAP_SYS_ADMIN for mount(2), and no AppArmor confinement,
+      # because Docker's default profile denies mount(2) even with that capability. This is far less
+      # than --privileged: no other devices or capabilities, and seccomp stays on. fusermount3 runs
+      # as root, so it needs neither a setuid wrapper nor /etc/fuse.conf.
       - name: Checks (Linux, pinned nixos/nix image)
         if: matrix.name == 'linux'
         run: |
           mkdir -p "$HOME/nix-cache" "$HOME/.cargo/registry" "$HOME/.cargo/git"
           docker run --rm \
+            --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
             -v "$GITHUB_WORKSPACE:/work" -w /work \
             -v "$HOME/nix-cache:/nix-cache" \
             -v "$HOME/.cargo/registry:/root/.cargo/registry" \

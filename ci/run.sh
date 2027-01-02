@@ -50,6 +50,21 @@ echo "::group::Tests"
 nix develop -c cargo test
 echo "::endgroup::"
 
+# fuser's NFS backend needs macOS 27. On older runners the tests are skipped with a warning that is
+# shown on the summary page of the run; everywhere else, being unable to mount is a failure.
+macos_major=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  macos_version="$(/usr/bin/sw_vers -productVersion)"
+  macos_major="${macos_version%%.*}"
+fi
+if [ -n "${macos_major}" ] && [ "${macos_major}" -lt 27 ]; then
+  echo "::warning title=Mount tests skipped::Real mounts need macOS 27, this runner has ${macos_version}"
+else
+  echo "::group::Tests with real mounts"
+  nix develop -c cargo test --test mount -- --ignored
+  echo "::endgroup::"
+fi
+
 echo "::group::Package"
 nix build
 echo "::endgroup::"
