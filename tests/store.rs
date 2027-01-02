@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use fuse_svn::content::{ContentStore, Settings};
+use fuse_svn::content::{ContentStore, Evicted, Settings, Stats};
 use fuse_svn::svn::{ExportDepth, ListEntry, RepoInfo, SpecialPaths, SvnBackend, SvnCli};
 use fuse_svn::tree::{NodeKind, ROOT, Tree};
 
@@ -43,7 +43,7 @@ fn run(cmd: &mut Command) {
 }
 
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     store: ContentStore<Counting>,
     exports: Arc<AtomicUsize>,
 }
@@ -105,7 +105,7 @@ fn fixture(settings: Settings) -> Fixture {
     )
     .unwrap();
     Fixture {
-        _dir: dir,
+        dir,
         store,
         exports,
     }
@@ -173,13 +173,16 @@ fn idle_directories_are_evicted_and_refetched() {
     assert_eq!(
         f.store
             .evict_idle(Instant::now(), Duration::from_secs(3600)),
-        0
+        Evicted::default()
     );
     assert!(cached.exists());
 
     // Idle: removed, then transparently fetched again.
     let later = Instant::now() + Duration::from_secs(7200);
-    assert_eq!(f.store.evict_idle(later, Duration::from_secs(3600)), 1);
+    assert_eq!(
+        f.store.evict_idle(later, Duration::from_secs(3600)),
+        Evicted { dirs: 1, bytes: 4 }
+    );
     assert!(!cached.exists());
     assert_eq!(read_all(&f.store, "d1/f1"), "one\n");
     assert_eq!(f.exports.load(Ordering::SeqCst), 2);
@@ -190,11 +193,32 @@ fn directories_with_open_files_are_not_evicted() {
     let f = fixture(Settings::default());
     let i = ino(&f.store, "d1/f1");
     let fh = f.store.open(i).unwrap();
-    let later = Instant::now() + Duration::from_secs(7200);
-    assert_eq!(f.store.evict_idle(later, Duration::from_secs(3600)), 0);
+    // There is no limit to how long a file may stay open.
+    let later = Instant::now() + Duration::from_hours(30 * 24);
+    assert_eq!(
+        f.store.evict_idle(later, Duration::from_secs(3600)),
+        Evicted::default()
+    );
+    assert!(f.store.cache_path(i).exists());
     assert_eq!(f.store.read(fh, 0, 16).unwrap(), b"one\n");
     f.store.release(i, fh);
-    assert_eq!(f.store.evict_idle(later, Duration::from_secs(3600)), 1);
+    assert_eq!(
+        f.store.evict_idle(later, Duration::from_secs(3600)),
+        Evicted { dirs: 1, bytes: 4 }
+    );
+}
+
+#[test]
+fn idle_time_starts_when_the_file_is_closed() {
+    let f = fixture(Settings::default());
+    let idle = Duration::from_millis(300);
+    let i = ino(&f.store, "d1/f1");
+    let fh = f.store.open(i).unwrap();
+    std::thread::sleep(idle);
+    f.store.release(i, fh);
+    assert_eq!(f.store.evict_idle(Instant::now(), idle).dirs, 0);
+    std::thread::sleep(idle);
+    assert_eq!(f.store.evict_idle(Instant::now(), idle).dirs, 1);
 }
 
 #[test]
@@ -207,4 +231,173 @@ fn concurrent_readers_of_one_directory_fetch_once() {
         }
     });
     assert_eq!(f.exports.load(Ordering::SeqCst), 1);
+}
+
+/// Every directory is fetched on its own.
+fn unbatched() -> Settings {
+    Settings {
+        batch_window: Duration::ZERO,
+        ..Settings::default()
+    }
+}
+
+/// Figures of the fixture repository before any access.
+const UNUSED: Stats = Stats {
+    dirs_total: 4,
+    files_total: 7,
+    bytes_total: 40,
+    dirs_cached: 0,
+    files_cached: 0,
+    bytes_cached: 0,
+    open_files: 0,
+    hits: 0,
+    misses: 0,
+    exports: 0,
+    bytes_fetched: 0,
+    dirs_evicted: 0,
+    bytes_evicted: 0,
+};
+
+#[test]
+fn stats_follow_accesses_and_evictions() {
+    let f = fixture(unbatched());
+    assert_eq!(f.store.stats(), UNUSED);
+
+    read_all(&f.store, "d1/d3/f3");
+    read_all(&f.store, "d1/d3/f4");
+    let link = ino(&f.store, "link");
+    f.store.read_link(link).unwrap();
+    f.store.read_link(link).unwrap();
+    let i = ino(&f.store, "a.txt");
+    let fh = f.store.open(i).unwrap();
+    let used = Stats {
+        dirs_cached: 2,
+        files_cached: 5,
+        bytes_cached: 32,
+        open_files: 1,
+        hits: 3,
+        misses: 2,
+        exports: 2,
+        bytes_fetched: 32,
+        ..UNUSED
+    };
+    assert_eq!(f.store.stats(), used);
+
+    // Only the directory without open files goes.
+    let evicted = f.store.evict_idle(Instant::now(), Duration::ZERO);
+    assert_eq!(evicted, Evicted { dirs: 1, bytes: 11 });
+    let pruned = Stats {
+        dirs_cached: 1,
+        files_cached: 3,
+        bytes_cached: 21,
+        dirs_evicted: 1,
+        bytes_evicted: 11,
+        ..used
+    };
+    assert_eq!(f.store.stats(), pruned);
+
+    // The symlink reads left no pin behind.
+    f.store.release(i, fh);
+    let evicted = f.store.evict_idle(Instant::now(), Duration::ZERO);
+    assert_eq!(evicted, Evicted { dirs: 1, bytes: 21 });
+    assert_eq!(
+        f.store.stats(),
+        Stats {
+            dirs_cached: 0,
+            files_cached: 0,
+            bytes_cached: 0,
+            open_files: 0,
+            dirs_evicted: 2,
+            bytes_evicted: 32,
+            ..pruned
+        }
+    );
+}
+
+#[test]
+fn escalated_fetch_counts_everything_it_transfers() {
+    let f = fixture(Settings {
+        batch_window: Duration::from_secs(3600),
+        ..Settings::default()
+    });
+    read_all(&f.store, "a.txt");
+    assert_eq!(f.store.stats().bytes_fetched, 21);
+    // Exports the whole tree, including the root files that are cached already.
+    read_all(&f.store, "d1/f1");
+    let stats = f.store.stats();
+    assert_eq!((stats.exports, stats.dirs_cached), (2, 4));
+    assert_eq!(stats.bytes_fetched, 21 + stats.bytes_total);
+}
+
+#[test]
+fn failed_fetch_is_a_miss_without_bytes() {
+    let f = fixture(unbatched());
+    fs::rename(f.dir.path().join("repo"), f.dir.path().join("gone")).unwrap();
+    assert!(f.store.open(ino(&f.store, "d1/f1")).is_err());
+    assert!(f.store.read_link(ino(&f.store, "link")).is_err());
+    assert_eq!(
+        f.store.stats(),
+        Stats {
+            misses: 2,
+            exports: 2,
+            ..UNUSED
+        }
+    );
+}
+
+#[test]
+fn failed_open_releases_its_pin() {
+    let f = fixture(unbatched());
+    read_all(&f.store, "d1/f1");
+    let i = ino(&f.store, "d1/f1");
+    fs::remove_file(f.store.cache_path(i)).unwrap();
+    assert!(f.store.open(i).is_err());
+    assert_eq!(f.store.stats().open_files, 0);
+    assert_eq!(f.store.evict_idle(Instant::now(), Duration::ZERO).dirs, 1);
+}
+
+#[test]
+fn readers_survive_constant_eviction() {
+    const ROUNDS: usize = 15;
+    let f = fixture(unbatched());
+    let files = [
+        ("a.txt", "alpha\n"),
+        ("d1/f1", "one\n"),
+        ("d1/d2/f2", "two\n"),
+        ("d1/d3/f3", "three\n"),
+        ("d1/d3/f4", "four\n"),
+    ];
+    let link = ino(&f.store, "link");
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let evictor = s.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                f.store.evict_idle(Instant::now(), Duration::ZERO);
+                std::thread::yield_now();
+            }
+        });
+        let readers: Vec<_> = (0..files.len())
+            .map(|n| {
+                let (f, files) = (&f, &files);
+                s.spawn(move || {
+                    for (path, content) in files.iter().cycle().skip(n).take(ROUNDS) {
+                        assert_eq!(read_all(&f.store, path), *content);
+                        assert_eq!(f.store.read_link(link).unwrap(), Path::new("a.txt"));
+                    }
+                })
+            })
+            .collect();
+        // Stop the evictor before reporting a failed reader, or the scope never ends.
+        let results: Vec<_> = readers.into_iter().map(|r| r.join()).collect();
+        done.store(true, Ordering::SeqCst);
+        evictor.join().unwrap();
+        assert!(results.iter().all(Result::is_ok));
+    });
+
+    f.store.evict_idle(Instant::now(), Duration::ZERO);
+    let stats = f.store.stats();
+    assert_eq!(stats.hits + stats.misses, (2 * ROUNDS * files.len()) as u64);
+    assert_eq!(stats.exports, f.exports.load(Ordering::SeqCst) as u64);
+    assert_eq!(stats.bytes_fetched, stats.bytes_evicted);
+    assert_eq!((stats.open_files, stats.dirs_cached), (0, 0));
 }

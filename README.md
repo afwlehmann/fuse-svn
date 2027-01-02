@@ -7,13 +7,26 @@ immediately (`ls -R`, `find`, `stat` cost one `svn list`); file content is fetch
 a directory at a time, and freed again when idle.
 
 ```
-fuse-svn [OPTIONS] <URL> <MOUNTPOINT>
-fuse-svn --evict-after 5m https://svn.example.com/repo/trunk /mnt/trunk
+fuse-svn mount [OPTIONS] <URL> <MOUNTPOINT>
+fuse-svn mount --evict-after 5m https://svn.example.com/repo/trunk /mnt/trunk
 ```
 
 Main options: `-r/--revision` (default HEAD), `--evict-after` (default `10m`, `0s` disables),
 `--cache-dir`, `--username`, `--password-from-stdin`. See `man fuse-svn` for all of them.
-Unmount with Ctrl-C.
+Unmount with Ctrl-C, `fusermount3 -u` (Linux) or `umount` (macOS).
+
+## Managing Running Mounts
+
+```
+fuse-svn list                         # running mounts
+fuse-svn stats [DIR]                  # cache usage, hit rate, fetched bytes
+fuse-svn prune [DIR] [--idle 5m]      # free cached content, e.g. only if idle for 5 minutes
+fuse-svn prune --stale                # delete caches left behind by crashed mounts
+```
+
+`DIR` is any path inside a mount; without it, all mounts are covered. `list` and `stats` accept
+`--json`. Pruning is safe at any time: directories with open files are kept, and everything else is
+fetched again when next read.
 
 ## Architecture
 
@@ -24,9 +37,12 @@ Unmount with Ctrl-C.
 - **Batching**: the first read in a directory runs one `svn export` for all its files. Fetches in
   neighbouring directories within `--batch-window` (`grep -r`, `cp -r`) escalate to one export
   of the whole subtree. Concurrent readers share a fetch.
-- **Eviction**: content is stored once, in the cache directory. Directories without open files
-  and idle for `--evict-after` are deleted from the cache; the tree stays browsable and the next
-  read fetches again.
+- **Eviction**: content is stored once, in the cache directory, and deleted once its directory has
+  been idle for `--evict-after`. A directory with open files is never idle, however long they stay
+  open; the time starts when the last one is closed. The tree stays browsable and the next read
+  fetches again.
+- **Private caches**: each mount has its own cache directory, deleted on unmount. `mount` also
+  cleans up after crashed mounts when it starts.
 
 ## Platforms
 

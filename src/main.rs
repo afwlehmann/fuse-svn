@@ -1,65 +1,22 @@
+mod cli;
+
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use fuser::{Config, MountOption, Session};
 
+use cli::{Cli, Command, MountArgs, PruneArgs};
+use fuse_svn::cache::{self, MountCache};
 use fuse_svn::content::{ContentStore, Reaper, Settings};
+use fuse_svn::control::{self, ControlServer, MountInfo, MountStatus, RunningMount};
 use fuse_svn::fs;
-use fuse_svn::svn::{Credentials, RepoInfo, SvnBackend, SvnCli, encode_url_path};
+use fuse_svn::svn::{Credentials, SvnBackend, SvnCli};
 use fuse_svn::tree::Tree;
-
-/// Mount a Subversion URL as a lean, read-only filesystem.
-///
-/// The whole tree is listed at mount time; file content is fetched on first access,
-/// one directory (or subtree, for recursive scans) at a time, and freed again when idle.
-#[derive(Parser, Debug)]
-#[command(version)]
-struct Args {
-    /// Repository URL (including any sub-path) to mount.
-    url: String,
-    /// Directory to mount on.
-    mountpoint: PathBuf,
-    /// Revision to mount (default: HEAD at mount time).
-    #[arg(short, long)]
-    revision: Option<u64>,
-    /// Where fetched content is cached.
-    #[arg(long, env = "FUSE_SVN_CACHE_DIR")]
-    cache_dir: Option<PathBuf>,
-    /// Free cached content of directories idle for this long ("0s" disables eviction).
-    #[arg(long, default_value = "10m", value_parser = humantime::parse_duration)]
-    evict_after: Duration,
-    /// Consecutive directory fetches closer together than this count as a recursive scan.
-    #[arg(long, default_value = "2s", value_parser = humantime::parse_duration)]
-    batch_window: Duration,
-    /// Largest subtree (in bytes) fetched in one go when a recursive scan is detected.
-    #[arg(long, default_value_t = 256 * 1024 * 1024)]
-    max_batch_bytes: u64,
-    /// Subversion user name.
-    #[arg(long)]
-    username: Option<String>,
-    /// Read the Subversion password from the first line of stdin.
-    #[arg(long)]
-    password_from_stdin: bool,
-    /// Accept untrusted server certificates.
-    #[arg(long)]
-    trust_server_cert: bool,
-    /// Allow other users to access the mount.
-    #[arg(long)]
-    allow_other: bool,
-}
-
-fn default_cache_dir() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("fuse-svn")
-}
 
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -67,8 +24,44 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
+        .with_writer(std::io::stderr)
         .init();
-    let args = Args::parse();
+    match Cli::parse().command {
+        Command::Mount(args) => mount(args),
+        Command::List { json } => show(None, json, cli::render_list),
+        Command::Stats { dir, json } => show(dir.as_deref(), json, cli::render_stats),
+        Command::Prune(args) if args.stale => prune_stale(args.cache_dir),
+        Command::Prune(PruneArgs { dir, idle, .. }) => prune(dir.as_deref(), idle),
+    }
+}
+
+fn default_cache_dir() -> PathBuf {
+    let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
+    var("FUSE_SVN_CACHE_DIR").map_or_else(
+        || {
+            var("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".cache")))
+                .unwrap_or_else(std::env::temp_dir)
+                .join("fuse-svn")
+        },
+        PathBuf::from,
+    )
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn mount(args: MountArgs) -> Result<()> {
+    // Once mounted, resolving the path would go through the mount itself.
+    let mountpoint = args
+        .mountpoint
+        .canonicalize()
+        .with_context(|| format!("cannot mount on {}", args.mountpoint.display()))?;
+    let cache_dir = std::path::absolute(args.cache_dir.unwrap_or_else(default_cache_dir))?;
 
     let password = if args.password_from_stdin {
         let mut line = String::new();
@@ -79,7 +72,7 @@ fn main() -> Result<()> {
     };
     let backend = SvnCli {
         credentials: Credentials {
-            username: args.username.clone(),
+            username: args.username,
             password,
         },
         trust_server_cert: args.trust_server_cert,
@@ -97,14 +90,25 @@ fn main() -> Result<()> {
     let specials = backend
         .special_paths(&url, info.revision)
         .context("cannot read file properties")?;
-    let tree = Arc::new(Tree::build(
-        &entries,
-        &specials,
-        std::time::SystemTime::now(),
-    ));
+    let tree = Arc::new(Tree::build(&entries, &specials, SystemTime::now()));
     tracing::info!("{} entries", entries.len());
 
-    let cache_root = cache_root(&args.cache_dir.unwrap_or_else(default_cache_dir), &info)?;
+    // From here on a signal must not kill the process, or the cache would be left behind.
+    let (stop, stopped) = mpsc::channel();
+    let ended = stop.clone();
+    ctrlc::set_handler(move || {
+        let _ = stop.send(());
+    })?;
+
+    match cache::prune_stale(&cache_dir) {
+        Ok(stale) if stale.caches > 0 => tracing::info!("{}", cli::render_stale(&stale)),
+        Ok(_) => {}
+        Err(e) => tracing::warn!("cannot remove stale caches: {e:#}"),
+    }
+
+    // Locals are dropped in reverse order of declaration: session, control server, reaper,
+    // store and finally the cache directory.
+    let cache = MountCache::create(&cache_dir)?;
     let settings = Settings {
         batch_window: args.batch_window,
         max_batch_bytes: args.max_batch_bytes,
@@ -112,13 +116,14 @@ fn main() -> Result<()> {
     let store = Arc::new(ContentStore::new(
         backend,
         tree,
-        url,
+        url.clone(),
         info.revision,
-        cache_root.clone(),
+        cache.content_dir(),
         settings,
     )?);
     let _reaper =
         (!args.evict_after.is_zero()).then(|| Reaper::spawn(Arc::clone(&store), args.evict_after));
+    let _control;
 
     let mut config = Config::default();
     config.mount_options = vec![
@@ -129,74 +134,103 @@ fn main() -> Result<()> {
     if args.allow_other {
         config.acl = fuser::SessionACL::All;
     }
-    let session = Session::new(fs::SvnFs::new(store), &args.mountpoint, &config)
-        .with_context(|| format!("cannot mount on {}", args.mountpoint.display()))?
+    let filesystem = fs::SvnFs::new(Arc::clone(&store), ended);
+    let _session = Session::new(filesystem, &mountpoint, &config)
+        .with_context(|| format!("cannot mount on {}", mountpoint.display()))?
         .spawn()?;
-
-    let (tx, rx) = mpsc::channel();
-    ctrlc::set_handler(move || {
-        let _ = tx.send(());
-    })?;
     tracing::info!(
         "mounted on {}; press Ctrl-C to unmount",
-        args.mountpoint.display()
+        mountpoint.display()
     );
-    if rx.recv().is_err() {
-        bail!("signal handler vanished");
-    }
-    drop(session);
-    let _ = std::fs::remove_dir_all(cache_root);
+
+    let mount_info = MountInfo {
+        id: cache.id().to_owned(),
+        pid: std::process::id(),
+        url,
+        revision: info.revision,
+        mountpoint,
+        cache_dir: cache.content_dir(),
+        started_at: unix_now(),
+    };
+    _control = control::runtime_dir()
+        .and_then(|dir| ControlServer::start(&dir, mount_info, Arc::clone(&store)))
+        .inspect_err(|e| {
+            tracing::warn!("list, stats and prune will not see this mount: {e:#}");
+        })
+        .ok();
+
+    stopped.recv().context("signal handler vanished")
+}
+
+/// The running mounts, or only the one containing `dir`.
+fn select_mounts(dir: Option<&Path>) -> Result<Vec<RunningMount>> {
+    let mounts = control::discover(&control::runtime_dir()?)?;
+    let Some(dir) = dir else {
+        return Ok(mounts);
+    };
+    // Resolving a path inside a mount counts as an access there, which would keep directories from
+    // being idle, and may hang. So it is only done if the path as given does not name a mount.
+    let path = std::path::absolute(dir)?;
+    let is_plain = !path.components().any(|c| c == Component::ParentDir);
+    is_plain
+        .then(|| control::find_mount(&mounts, &path))
+        .flatten()
+        .or_else(|| control::find_mount(&mounts, &path.canonicalize().ok()?))
+        .map(|m| vec![m.clone()])
+        .with_context(|| format!("{} is not inside a running mount", dir.display()))
+}
+
+fn show(
+    dir: Option<&Path>,
+    json: bool,
+    render: impl Fn(&[&MountStatus], u64) -> String,
+) -> Result<()> {
+    let mounts = select_mounts(dir)?;
+    let statuses: Vec<&MountStatus> = mounts.iter().map(|m| &m.status).collect();
+    let output = if json {
+        serde_json::to_string_pretty(&statuses)?
+    } else {
+        render(&statuses, unix_now())
+    };
+    println!("{output}");
     Ok(())
 }
 
-/// The directory dedicated to this mount. It is deleted recursively on start and on unmount, so
-/// anything that is not strictly inside `cache_dir` is refused.
-fn cache_root(cache_dir: &Path, info: &RepoInfo) -> Result<PathBuf> {
-    let root = cache_dir
-        .join(&info.uuid)
-        .join(encode_url_path(&info.relative_url))
-        .join(format!("r{}", info.revision));
-    let is_inside = root.strip_prefix(cache_dir).is_ok_and(|inner| {
-        inner
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-    });
-    if !is_inside {
-        bail!(
-            "cache path {} is outside the cache directory {}",
-            root.display(),
-            cache_dir.display()
-        );
+fn prune(dir: Option<&Path>, idle: Duration) -> Result<()> {
+    let mounts = select_mounts(dir)?;
+    if mounts.is_empty() {
+        println!("{}", cli::NO_MOUNTS);
     }
-    Ok(root)
+    let failed = mounts
+        .iter()
+        .filter(|m| {
+            let mountpoint = m.status.info.mountpoint.display();
+            match m.prune(idle) {
+                Ok(evicted) => println!("{mountpoint}: {}", cli::render_evicted(&evicted)),
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return true;
+                }
+            }
+            false
+        })
+        .count();
+    if failed > 0 {
+        bail!("could not prune {failed} of {} mounts", mounts.len());
+    }
+    Ok(())
+}
+
+fn prune_stale(cache_dir: Option<PathBuf>) -> Result<()> {
+    let stale = cache::prune_stale(&cache_dir.unwrap_or_else(default_cache_dir))?;
+    println!("{}", cli::render_stale(&stale));
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, cache_root};
-    use clap::CommandFactory;
-    use fuse_svn::svn::RepoInfo;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn cache_root_stays_inside_cache_dir() {
-        let root = |uuid: &str, relative_url: &str| {
-            let info = RepoInfo {
-                uuid: uuid.to_owned(),
-                relative_url: relative_url.to_owned(),
-                revision: 7,
-            };
-            cache_root(Path::new("/cache"), &info)
-        };
-        assert_eq!(
-            root("abc-123", "^/trunk").unwrap(),
-            PathBuf::from("/cache/abc-123/%5E/trunk/r7")
-        );
-        assert!(root("abc-123", "/home/alice/data").is_err());
-        assert!(root("abc-123", "^/../../../data").is_err());
-        assert!(root("/data", "^/trunk").is_err());
-        assert!(root("..", "^/trunk").is_err());
-    }
+    use super::Cli;
+    use clap::{Command, CommandFactory};
 
     #[test]
     fn man_page_version_matches_cargo() {
@@ -208,15 +242,47 @@ mod tests {
         );
     }
 
-    /// Every option known to clap must be documented in the man page.
-    #[test]
-    fn man_page_documents_all_options() {
-        let man = include_str!("../man/fuse-svn.1").replace("\\-", "-");
-        let missing: Vec<String> = Args::command()
+    /// Full names (`fuse-svn list`) of all commands below `cmd`, and the options of each.
+    fn documented_names(cmd: &Command, name: &str) -> Vec<String> {
+        let options = cmd
             .get_arguments()
-            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
-            .filter(|flag| !man.contains(flag.as_str()))
+            .filter_map(|a| a.get_long().map(|l| format!("--{l}")));
+        let subcommands = cmd.get_subcommands().flat_map(|sub| {
+            let sub_name = format!("{name} {}", sub.get_name());
+            documented_names(sub, &sub_name)
+        });
+        std::iter::once(name.to_owned())
+            .chain(options)
+            .chain(subcommands)
+            .collect()
+    }
+
+    /// Every subcommand and option known to clap must be documented in the man page.
+    #[test]
+    fn man_page_documents_all_commands_and_options() {
+        let man = include_str!("../man/fuse-svn.1").replace("\\-", "-");
+        let missing: Vec<String> = documented_names(&Cli::command(), "fuse-svn")
+            .into_iter()
+            .filter(|name| !man.contains(name.as_str()))
             .collect();
         assert!(missing.is_empty(), "undocumented in man page: {missing:?}");
+    }
+
+    /// The overview documents need not list every option, but must show every command.
+    #[test]
+    fn overview_documents_show_all_commands() {
+        let documents = [("README.md", include_str!("../README.md"))];
+        let missing: Vec<String> = Cli::command()
+            .get_subcommands()
+            .map(|sub| format!("fuse-svn {}", sub.get_name()))
+            .flat_map(|name| {
+                documents
+                    .iter()
+                    .filter(|(_, text)| !text.contains(&name))
+                    .map(|(document, _)| format!("{name} in {document}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert!(missing.is_empty(), "undocumented: {missing:?}");
     }
 }
