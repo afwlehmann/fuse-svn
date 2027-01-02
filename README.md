@@ -113,8 +113,12 @@ so local runs match CI.
 ```
 nix develop -c cargo build
 nix develop -c cargo test      # unit tests and integration tests (local svnadmin repo)
+nix develop -c cargo test --test mount -- --ignored   # tests with real mounts
 nix develop -c cargo clippy --all-targets
 nix develop -c git commit      # hooks: formatting, secret scan, Conventional Commits
 ```
+
+The tests with real mounts are ignored by default, because mounting needs privileges: `/dev/fuse` and
+`fusermount3` on Linux, or macOS 27+. CI runs them on Linux.
 
 `nix develop` alone opens an interactive shell.

@@ -5,6 +5,7 @@ Read-only, lean FUSE filesystem for Subversion, in Rust. See `README.md` for beh
 ## Commands (always inside the dev shell)
 
 - `nix develop -c cargo test` — unit + integration tests (integration needs `svn`/`svnadmin`, provided by the shell)
+- `nix develop -c cargo test --test mount -- --ignored` — runs the binary with real mounts. Ignored by default because mounting needs privileges (Linux: `/dev/fuse` and `fusermount3`, macOS: 27+); once requested, a failing mount is a failing test. Run it after changes to mounting, unmounting or the FUSE adapter.
 - `nix develop -c cargo clippy --all-targets` and `nix develop -c cargo fmt`
 - `nix flake check --no-build` — verify the flake; ask before the full `nix flake check`
 - Pre-commit hooks come from git-hooks.nix (nixfmt, rustfmt, ripsecrets, convco); commits use Conventional Commits.
@@ -68,7 +69,7 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 
 ## CI (`.github/workflows/`)
 
-- `ci.yml`: matrix linux (`docker run` of the `nixos/nix` image pinned by digest, executing `ci/run.sh`) + macos (Nix installed at job start, same script). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, `nix build`. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
+- `ci.yml`: matrix linux (`docker run` of the `nixos/nix` image pinned by digest, executing `ci/run.sh`) + macos (Nix installed at job start, same script). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, tests with real mounts, `nix build`. For the mounts, the Linux container gets `/dev/fuse`, `CAP_SYS_ADMIN` and no AppArmor profile, but not `--privileged`; macOS runners older than 27 skip them with a warning annotation. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
 - `release.yml`: described above; reuses `ci.yml` via `workflow_call`.
 - `pages.yml`: deploys `site/` to https://afwlehmann.github.io/fuse-svn/ when it changes on `main`.
 
