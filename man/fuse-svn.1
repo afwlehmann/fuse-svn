@@ -1,4 +1,4 @@
-.TH FUSE-SVN 1 "2026-12-29" "fuse-svn 0.1.0" "User Commands"
+.TH FUSE-SVN 1 "2027-01-02" "fuse-svn 0.1.0" "User Commands"
 .SH NAME
 fuse-svn \- lean, read-only FUSE filesystem for Subversion
 .SH SYNOPSIS
@@ -13,6 +13,9 @@ fuse-svn \- lean, read-only FUSE filesystem for Subversion
 .RI [ DIR ]
 .RB [ \-\-json ]
 .br
+.B fuse\-svn fetch
+.I PATH
+.br
 .B fuse\-svn prune
 .RI [ DIR ]
 .RB [ \-\-idle
@@ -24,6 +27,9 @@ fuse-svn \- lean, read-only FUSE filesystem for Subversion
 .RI [ DIR ]
 .RB [ \-\-cache\-dir
 .IR DIR ]
+.br
+.B fuse\-svn unmount
+.I DIR
 .SH DESCRIPTION
 .B fuse-svn
 mounts a Subversion repository location read-only.
@@ -88,11 +94,17 @@ List the running mounts of the current user.
 .B stats
 Show usage figures of running mounts.
 .TP
+.B fetch
+Load everything at or below a path into the cache ahead of use.
+.TP
 .B prune
 Free cached content that has not been used for a while.
 .TP
 .B erase
 Free all cached content.
+.TP
+.B unmount
+Unmount a running mount and wait until it has ended.
 .PP
 Every command accepts
 .BR \-h ", " \-\-help .
@@ -152,6 +164,8 @@ recursive scan.
 Content that is cached already counts as well, because the export transfers it
 again.
 If a subtree is larger, smaller ones inside it are fetched.
+.B fetch
+splits larger subtrees only if that does not take too many exports.
 Default: 268435456 (256 MiB).
 .TP
 .BI \-\-cache\-dir " DIR"
@@ -197,6 +211,38 @@ It is an error if no running mount contains it.
 .TP
 .B \-\-json
 Print a JSON array with one element per mount.
+.SH FETCH
+Load everything at or below
+.I PATH
+into the cache of the running mount, for example before going offline, and print
+the number of files and bytes fetched and how much was cached already.
+.PP
+Fetched content is evicted like any other once it has been idle for the
+.B \-\-evict\-after
+of the mount, counted from the end of the fetch.
+To keep it for longer than the default of ten minutes, mount with a longer time,
+or with
+.B 0s
+to keep it until it is erased.
+.PP
+The mount does the work, with as few exports as is reasonable, and shares them
+with concurrent readers.
+Cached content is only downloaded again if that is cheaper than another export.
+.B \-\-max\-batch\-bytes
+never prevents fetching; larger subtrees are split into several exports if that
+does not take too many.
+.PP
+The command waits for as long as the mount keeps working.
+If it is interrupted, the mount stops after the current export.
+After that or an error, what has been fetched so far stays cached, and running
+the command again continues from there.
+Unmounting cancels the fetch.
+.TP
+.I PATH
+File or directory inside a running mount.
+Content is cached per directory, so a file stands for all files directly in
+its directory.
+Symbolic links inside the mount are not followed.
 .SH PRUNE
 Free cached content that has been idle for long enough, both of running mounts
 and in caches left behind by earlier ones, and print the number of files and
@@ -238,6 +284,30 @@ Where to look for unused caches.
 Default: as for
 .BR mount .
 Cannot be combined with the path of a mount.
+.SH UNMOUNT
+Unmount the running mount containing
+.I DIR
+and return once it has ended: its control socket is gone and its cache is saved
+for the next mount.
+Running fetches are cancelled, and reads waiting for content fail.
+It is an error if the mount has not ended after 30 seconds.
+.PP
+The command is refused while files are open.
+To unmount nevertheless, stop the mount process with Ctrl\-C or SIGTERM; its
+process id is shown by
+.BR stats .
+Programs then get errors for the files that they still have open: on macOS the
+filesystem is unmounted by force, and on Linux it is detached and its process
+exits a few seconds later.
+.PP
+A working directory inside the mount does not prevent unmounting; it becomes
+unusable.
+A service manager may restart the mount, as launchd does for mounts managed by
+the Home Manager module on macOS.
+.TP
+.I DIR
+Any path inside the mount, including the mount point.
+It is an error if no running mount contains it.
 .SH ENVIRONMENT
 .TP
 .B FUSE_SVN_CACHE_DIR
@@ -253,9 +323,11 @@ or
 if unset.
 .BR list ,
 .BR stats ,
-.B prune
-and
+.BR fetch ,
+.BR prune ,
 .B erase
+and
+.B unmount
 only find mounts that were started with the same directory.
 .TP
 .B RUST_LOG
@@ -302,10 +374,20 @@ fuse\-svn mount \-r 1234 \-\-username alice \-\-password\-from\-stdin \e
 .fi
 .RE
 .PP
+Keep content for a day, and load the documentation before going offline:
+.PP
+.RS
+.nf
+fuse\-svn mount \-\-evict\-after 1d https://svn.example.com/repo/trunk /mnt/trunk
+fuse\-svn fetch /mnt/trunk/docs
+.fi
+.RE
+.PP
 Unmount with Ctrl\-C in the foreground process, or:
 .PP
 .RS
 .nf
+fuse\-svn unmount /mnt/trunk
 fusermount3 \-u /mnt/trunk    # Linux
 umount /mnt/trunk            # macOS
 .fi
@@ -351,14 +433,17 @@ is still fetched together with the other files of its directory.
 One export covers one subtree: if a directory has many subdirectories and is
 larger than this limit, a recursive scan needs at least one export for each of
 them.
+While a read waits for a fetch, other accesses to the same mount wait, too.
 .SH EXIT STATUS
 .B 0
 on success, for
 .B mount
 after a clean unmount;
 non-zero on errors, for example if the repository cannot be queried, the mount
-fails, or
+fails, files prevent unmounting, or
 .I DIR
+or
+.I PATH
 is not inside a running mount.
 .SH SEE ALSO
 .BR svn (1),

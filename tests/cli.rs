@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -9,7 +10,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use fuse_svn::cache::{Location, MountCache};
-use fuse_svn::content::{Evicted, SavedDir, Stats};
+use fuse_svn::content::{Evicted, Fetched, SavedDir, Stats};
 use fuse_svn::control::{MountInfo, MountStatus, Request, Response};
 use tempfile::TempDir;
 
@@ -76,6 +77,8 @@ fn directory_outside_any_mount_is_an_error() {
         ["stats", existing],
         ["prune", existing],
         ["erase", existing],
+        ["fetch", existing],
+        ["unmount", existing],
         ["stats", "/does/not/exist"],
     ] {
         let out = cli.run(&args);
@@ -96,6 +99,9 @@ fn conflicting_arguments_are_rejected() {
         &["prune", "--cache-dir", "/some/dir", "/mnt"][..],
         &["erase", "--cache-dir", "/some/dir", "/mnt"],
         &["erase", "--idle", "1m"],
+        &["fetch"],
+        &["fetch", "/mnt/a", "/mnt/b"],
+        &["unmount"],
         &["https://example.org/svn", "/mnt"],
         &[],
     ] {
@@ -161,6 +167,11 @@ fn mount_point_must_exist() {
 
 /// Answers control requests like a mount at `/mnt/<id>` that responds to prune with `pruned`.
 fn fake_mount(cli: &Cli, id: &str, pruned: Response) {
+    fake_mount_at(cli, id, format!("/mnt/{id}").into(), pruned);
+}
+
+/// Reports the requested path of a fetch as the fetched directory.
+fn fake_mount_at(cli: &Cli, id: &str, mountpoint: PathBuf, pruned: Response) {
     let runtime_dir = cli.dir.path().join("run");
     fs::create_dir_all(&runtime_dir).unwrap();
     let listener = UnixListener::bind(runtime_dir.join(format!("{id}.sock"))).unwrap();
@@ -170,7 +181,7 @@ fn fake_mount(cli: &Cli, id: &str, pruned: Response) {
             pid: 1,
             url: "file:///repo".to_owned(),
             revision: 7,
-            mountpoint: format!("/mnt/{id}").into(),
+            mountpoint,
             cache_dir: "/cache".into(),
             started_at: 0,
         },
@@ -182,10 +193,16 @@ fn fake_mount(cli: &Cli, id: &str, pruned: Response) {
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line).unwrap();
             let response = match serde_json::from_str(&line).unwrap() {
-                Request::Status => &status,
-                Request::Prune { .. } => &pruned,
+                Request::Status => status.clone(),
+                Request::Prune { .. } => pruned.clone(),
+                Request::Fetch { path } => Response::Fetched(Fetched {
+                    dir: path.to_str().unwrap().to_owned(),
+                    files: 1,
+                    ..Fetched::default()
+                }),
+                Request::Unmount => Response::Unmounted,
             };
-            writeln!(stream, "{}", serde_json::to_string(response).unwrap()).unwrap();
+            writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
         }
     });
 }
@@ -209,7 +226,7 @@ fn failed_prune_does_not_stop_the_others() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "/mnt/b: freed 2 files, 1 B (kept 1 directory with open files)\n\
+        "/mnt/b: freed 2 files, 1 B (kept 1 directory in use)\n\
          unused caches: freed 0 files, 0 B\n"
     );
     assert!(stderr(&out).contains("/mnt/a"), "{}", stderr(&out));
@@ -232,4 +249,51 @@ fn json_is_an_array_even_for_a_single_mount() {
     };
     assert_eq!(mountpoints(&["list", "--json"]), ["/mnt/a", "/mnt/b"]);
     assert_eq!(mountpoints(&["stats", "/mnt/b", "--json"]), ["/mnt/b"]);
+}
+
+#[test]
+fn fetch_sends_the_path_inside_the_mount() {
+    let cli = Cli::new();
+    let dir = cli.dir.path().canonicalize().unwrap();
+    let mountpoint = dir.join("mnt");
+    fs::create_dir(&mountpoint).unwrap();
+    fs::create_dir(mountpoint.join("sub")).unwrap();
+    symlink(&dir, dir.join("link")).unwrap();
+    symlink(mountpoint.join("sub"), dir.join("into")).unwrap();
+    fake_mount_at(
+        &cli,
+        "a",
+        mountpoint.clone(),
+        Response::Pruned(Evicted::default()),
+    );
+
+    let root = mountpoint.to_str().unwrap();
+    for (path, inside) in [
+        ("mnt", ""),
+        ("mnt/./sub/file", "/sub/file"),
+        // Exists only in the eyes of the mount.
+        ("link/mnt/sub", "/sub"),
+        ("mnt/../mnt/sub", "/sub"),
+        ("into", "/sub"),
+        ("into/x", "/sub/x"),
+    ] {
+        let path = format!("{}/{path}", dir.display());
+        assert_eq!(
+            cli.stdout(&["fetch", &path]),
+            format!("{root}{inside}: fetched 1 file, 0 B\n"),
+            "{path}"
+        );
+    }
+    let outside = format!("{root}/../other");
+    assert_eq!(cli.run(&["fetch", &outside]).status.code(), Some(1));
+}
+
+#[test]
+fn unmount_reports_the_mount_point() {
+    let cli = Cli::new();
+    fake_mount(&cli, "a", Response::Pruned(Evicted::default()));
+    assert_eq!(
+        cli.stdout(&["unmount", "/mnt/a/sub"]),
+        "/mnt/a: unmounted\n"
+    );
 }

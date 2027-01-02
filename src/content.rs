@@ -6,7 +6,7 @@
 //! escalated to ever larger subtrees. Cached content is immutable (the revision is pinned)
 //! and is deleted again once a directory has been idle for the configured time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::svn::{ExportDepth, SvnBackend, encode_url_path};
@@ -73,8 +73,20 @@ pub struct Evicted {
     pub dirs: u64,
     pub files: u64,
     pub bytes: u64,
-    /// Cached directories that were kept because of open files.
+    /// Cached directories that were kept because of open files or a running fetch.
     pub dirs_in_use: u64,
+}
+
+/// What [`ContentStore::fetch_ahead`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fetched {
+    /// The directory, relative to the mount root, which itself is `""`.
+    pub dir: String,
+    pub files: u64,
+    pub bytes: u64,
+    /// What was cached already, or fetched by somebody else meanwhile.
+    pub files_cached: u64,
+    pub bytes_cached: u64,
 }
 
 /// A cached directory, as remembered from one mount to the next.
@@ -101,9 +113,8 @@ const EVIDENCE_OF_SCAN_STEP: u32 = 3;
 const EVIDENCE_OF_OTHER_STEP: u32 = 1;
 const MAX_EVIDENCE: u32 = 32;
 
-/// Cached content that may be transferred again per directory of the budget, on top of as much as
-/// the new content. Running `svn` once more takes about as long as transferring this.
-const REFETCH_ALLOWANCE: u64 = 1024 * 1024;
+/// Downloading this many bytes again is as bad as one more `svn export`.
+const EXPORT_COST: u64 = 1024 * 1024;
 
 /// What a series of fetches in quick succession tells about the access pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,7 +225,8 @@ pub fn plan(
             }
             pending.extend(tree.dirs_in(dir).filter(|d| Some(*d) != below));
         }
-        let refetch_limit = new_bytes.saturating_add(budget.saturating_mul(REFETCH_ALLOWANCE));
+        // As much again as the new content, plus what the saved exports are worth.
+        let refetch_limit = new_bytes.saturating_add(budget.saturating_mul(EXPORT_COST));
         if new_dirs > best_new_dirs && cached_bytes <= refetch_limit {
             best = Plan::Subtree(root);
             best_new_dirs = new_dirs;
@@ -225,6 +237,92 @@ pub fn plan(
         below = Some(root);
     }
     best
+}
+
+/// A subtree above the batch limit is only split into exports of at least this fraction of the
+/// limit on average; otherwise a directory with thousands of small ones would need as many exports.
+const MIN_BATCH_FRACTION: u64 = 16;
+
+const UNMOUNTING: &str = "the filesystem is being unmounted";
+
+/// How to fetch a directory with everything below it.
+#[derive(Debug, Clone, Copy, Default)]
+struct SubtreePlan {
+    bytes: u64,
+    exports: u64,
+    cost: u64,
+    /// With a single export, rather than its files and each child on their own.
+    is_whole: bool,
+}
+
+/// Exports that together fetch all `is_missing` directories at or below `root`.
+///
+/// Weighs the number of exports against what would be downloaded although it is not missing.
+/// Exports above `max_bytes` are split up where that does not take too many: this way, others
+/// wait less for a directory, and less is lost if an export fails.
+pub fn plan_fetch(
+    tree: &Tree,
+    root: Ino,
+    max_bytes: u64,
+    is_missing: impl Fn(Ino) -> bool,
+) -> Vec<Plan> {
+    let mut plans: HashMap<Ino, SubtreePlan> = HashMap::new();
+    // Children before parents, so that an entry holds the sum of the children when it is visited.
+    for dir in tree.subtree_dirs(root).into_iter().rev() {
+        let children = plans.remove(&dir).unwrap_or_default();
+        let own_bytes = tree.dir_bytes(dir);
+        let bytes = children.bytes.saturating_add(own_bytes);
+        let (own_exports, own_cost) = if is_missing(dir) {
+            (1, EXPORT_COST.saturating_add(own_bytes))
+        } else {
+            (0, 0)
+        };
+        let split = SubtreePlan {
+            bytes,
+            exports: children.exports + own_exports,
+            cost: children.cost.saturating_add(own_cost),
+            is_whole: false,
+        };
+        let whole = SubtreePlan {
+            bytes,
+            exports: 1,
+            cost: EXPORT_COST.saturating_add(bytes),
+            is_whole: true,
+        };
+        let is_too_large =
+            bytes > max_bytes && split.exports <= bytes / (max_bytes / MIN_BATCH_FRACTION).max(1);
+        let plan = if split.exports <= 1 || split.cost < whole.cost || is_too_large {
+            split
+        } else {
+            whole
+        };
+        plans.insert(dir, plan);
+        if let Some(node) = tree.get(dir).filter(|_| dir != root) {
+            let siblings = plans.entry(node.parent).or_default();
+            siblings.bytes = siblings.bytes.saturating_add(plan.bytes);
+            siblings.exports += plan.exports;
+            siblings.cost = siblings.cost.saturating_add(plan.cost);
+        }
+    }
+
+    let mut exports = Vec::new();
+    let mut pending = vec![root];
+    while let Some(dir) = pending.pop() {
+        let Some(plan) = plans.get(&dir).filter(|p| p.exports > 0) else {
+            continue;
+        };
+        if plan.is_whole {
+            exports.push(Plan::Subtree(dir));
+            continue;
+        }
+        if is_missing(dir) {
+            exports.push(Plan::DirFiles(dir));
+        }
+        let children = tree.get(dir).map_or(&[][..], |n| &n.children);
+        // Files have no plan.
+        pending.extend(children.iter().rev().map(|(_, child)| *child));
+    }
+    exports
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +391,7 @@ struct Inner {
     handles: HashMap<u64, File>,
     next_handle: u64,
     counters: Counters,
+    is_cancelled: bool,
 }
 
 impl Inner {
@@ -625,6 +724,134 @@ impl<B: SvnBackend> ContentStore<B> {
         result
     }
 
+    /// Makes sure that everything in `scope` is cached, with as many exports as that takes. Nothing
+    /// of it is evicted before this returns; from then on it counts as just used. What was fetched
+    /// before a failure stays cached. Gives up before the next export once `is_abandoned`.
+    pub fn fetch_ahead(&self, scope: Plan, is_abandoned: impl Fn() -> bool) -> Result<Fetched> {
+        let (dir, dirs) = match scope {
+            Plan::DirFiles(dir) => (dir, vec![dir]),
+            Plan::Subtree(dir) => (dir, self.tree.subtree_dirs(dir)),
+        };
+        // A directory without files needs no fetch.
+        let wanted: Vec<Ino> = dirs
+            .into_iter()
+            .filter(|d| !self.tree.files_in(*d).is_empty())
+            .collect();
+        let total = Usage::of(&self.tree, &wanted);
+        let mut missing: HashSet<Ino> = wanted.iter().copied().collect();
+        let fetched = self.fetch_missing(dir, &mut missing, is_abandoned);
+        let mut inner = lock(&self.inner);
+        for d in wanted.iter().filter(|d| !missing.contains(d)) {
+            inner.unpin(*d);
+        }
+        drop(inner);
+        let Usage { files, bytes, .. } = Usage::of(&self.tree, &fetched?);
+        Ok(Fetched {
+            dir: self.tree.path(dir),
+            files,
+            bytes,
+            files_cached: total.files - files,
+            bytes_cached: total.bytes - bytes,
+        })
+    }
+
+    /// Pins all `missing` directories, which are at or below `dir`, and removes them from the set
+    /// as they turn out to be cached or are fetched. Returns those that it has fetched.
+    fn fetch_missing(
+        &self,
+        dir: Ino,
+        missing: &mut HashSet<Ino>,
+        is_abandoned: impl Fn() -> bool,
+    ) -> Result<Vec<Ino>> {
+        let mut fetched = Vec::new();
+        loop {
+            ensure!(!is_abandoned(), "nobody waits for the fetch any more");
+            let Some((plan, claimed)) = self.claim_missing(dir, missing)? else {
+                return Ok(fetched);
+            };
+            let result = self.fetch(plan, &claimed);
+            let mut inner = lock(&self.inner);
+            let now = Instant::now();
+            for d in &claimed {
+                if result.is_ok() {
+                    inner.set_state(*d, DirState::Cached, now);
+                    if missing.remove(d) {
+                        inner.pin(*d);
+                    }
+                } else {
+                    inner.set_state(*d, DirState::Uncached, now);
+                }
+            }
+            if result.is_ok() {
+                inner.counters.bytes_fetched += match plan {
+                    Plan::DirFiles(d) => self.tree.dir_bytes(d),
+                    Plan::Subtree(root) => {
+                        Usage::of(&self.tree, &self.tree.subtree_dirs(root)).bytes
+                    }
+                };
+            }
+            let is_cancelled = inner.is_cancelled;
+            drop(inner);
+            self.settled.notify_all();
+            if result.is_err() {
+                ensure!(!is_cancelled, UNMOUNTING);
+            }
+            result?;
+            fetched.extend(claimed);
+        }
+    }
+
+    /// Claims the directories of the next export for [`ContentStore::fetch_missing`]; `None` once
+    /// nothing is missing. Waits for what others are fetching only when nothing else is left.
+    fn claim_missing(
+        &self,
+        dir: Ino,
+        missing: &mut HashSet<Ino>,
+    ) -> Result<Option<(Plan, Vec<Ino>)>> {
+        let mut inner = lock(&self.inner);
+        loop {
+            ensure!(!inner.is_cancelled, UNMOUNTING);
+            missing.retain(|d| {
+                let is_cached = inner.state(*d) == DirState::Cached;
+                if is_cached {
+                    inner.pin(*d);
+                }
+                !is_cached
+            });
+            if missing.is_empty() {
+                return Ok(None);
+            }
+            // Planned anew each time, as others may have fetched something meanwhile.
+            let plans = plan_fetch(&self.tree, dir, self.settings.max_batch_bytes, |d| {
+                missing.contains(&d) && inner.state(d) == DirState::Uncached
+            });
+            if let Some(plan) = plans.first().copied() {
+                let claimed: Vec<Ino> = match plan {
+                    Plan::DirFiles(d) => vec![d],
+                    Plan::Subtree(root) => (self.tree.subtree_dirs(root).into_iter())
+                        .filter(|d| inner.state(*d) == DirState::Uncached)
+                        .collect(),
+                };
+                let now = Instant::now();
+                for d in &claimed {
+                    inner.set_state(*d, DirState::Fetching, now);
+                }
+                return Ok(Some((plan, claimed)));
+            }
+            inner = self
+                .settled
+                .wait(inner)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Called when the mount ends: lets running fetches fail instead of delaying that.
+    pub fn cancel(&self) {
+        lock(&self.inner).is_cancelled = true;
+        self.settled.notify_all();
+        self.backend.cancel();
+    }
+
     /// Opens a file for reading, fetching its directory first. Returns a handle for [`read`].
     pub fn open(&self, ino: Ino) -> Result<u64> {
         let node = self.tree.get(ino).context("no such inode")?;
@@ -835,6 +1062,58 @@ mod tests {
         }
     }
 
+    /// A tree of `files` with their sizes, and the planned exports as patterns.
+    fn fetch_plan(files: &[(&str, u64)], max_bytes: u64, cached: &[&str]) -> Vec<String> {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(path, size)| crate::tree::tests::entry(path, crate::svn::EntryKind::File, *size))
+            .collect();
+        let t = Tree::build(&entries, &Default::default(), std::time::UNIX_EPOCH);
+        let is_missing = |d| !t.files_in(d).is_empty() && !cached.contains(&t.path(d).as_str());
+        plan_fetch(&t, ROOT, max_bytes, is_missing)
+            .into_iter()
+            .map(|plan| match plan {
+                Plan::DirFiles(d) => format!("{}/*", t.path(d)),
+                Plan::Subtree(d) => format!("{}/**", t.path(d)),
+            })
+            .collect()
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn fetching_ahead_downloads_little_again() {
+        let files = [("a/f", 1), ("a/b/f", 1), ("big/f", 50 * MIB), ("c/f", 1)];
+        let plan = |cached| fetch_plan(&files, 256 * MIB, cached);
+        assert_eq!(plan(&[]), ["/**"]);
+        assert_eq!(plan(&["big"]), ["a/**", "c/*"]);
+        // Not worth another export.
+        assert_eq!(plan(&["a"]), ["/**"]);
+        assert_eq!(plan(&["a", "a/b", "big"]), ["c/*"]);
+        assert!(plan(&["a", "a/b", "big", "c"]).is_empty());
+    }
+
+    #[test]
+    fn fetching_ahead_splits_large_subtrees_within_reason() {
+        let files = [
+            ("f", 1),
+            ("a/f", 6 * MIB),
+            ("a/b/f", 6 * MIB),
+            ("c/d/f", 20 * MIB),
+            ("c/e/f", 1),
+        ];
+        assert_eq!(
+            fetch_plan(&files, 16 * MIB, &[]),
+            ["/*", "a/**", "c/d/*", "c/e/*"]
+        );
+        // A limit of zero must not divide by zero.
+        assert_eq!(fetch_plan(&files, 0, &[]).len(), 5);
+        // Many tiny directories are fetched at once all the same.
+        let names: Vec<String> = (0..1000).map(|i| format!("{i}/f")).collect();
+        let tiny: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), MIB / 10)).collect();
+        assert_eq!(fetch_plan(&tiny, 16 * MIB, &[]), ["/**"]);
+    }
+
     #[test]
     fn first_fetch_is_single_directory() {
         let t = sample();
@@ -866,7 +1145,7 @@ mod tests {
 
     #[test]
     fn large_cached_content_is_not_transferred_again() {
-        let entries = [("big/f", 200 * REFETCH_ALLOWANCE), ("a/f", 1), ("b/f", 1)]
+        let entries = [("big/f", 200 * EXPORT_COST), ("a/f", 1), ("b/f", 1)]
             .map(|(path, size)| entry(path, EntryKind::File, size));
         let t = Tree::build(&entries, &Default::default(), std::time::UNIX_EPOCH);
         let [big, a] = ["big", "a"].map(|p| t.find_dir(p).unwrap());

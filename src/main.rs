@@ -13,7 +13,7 @@ use fuser::{Config, MountOption, Session};
 use cli::{CacheTarget, Cli, Command, MountArgs};
 use fuse_svn::cache::{self, Location, MountCache};
 use fuse_svn::content::{ContentStore, Reaper, Settings};
-use fuse_svn::control::{self, ControlServer, MountInfo, MountStatus, RunningMount};
+use fuse_svn::control::{self, ControlServer, MountInfo, MountStatus, RunningMount, Stop};
 use fuse_svn::fs;
 use fuse_svn::svn::{Credentials, SvnBackend, SvnCli};
 use fuse_svn::tree::Tree;
@@ -30,8 +30,10 @@ fn main() -> Result<()> {
         Command::Mount(args) => mount(args),
         Command::List { json } => show(None, json, cli::render_list),
         Command::Stats { dir, json } => show(dir.as_deref(), json, cli::render_stats),
+        Command::Fetch { path } => fetch(&path),
         Command::Prune { target, idle } => free(target, idle),
         Command::Erase { target } => free(target, Some(Duration::ZERO)),
+        Command::Unmount { dir } => unmount(&dir),
     }
 }
 
@@ -70,13 +72,11 @@ fn mount(args: MountArgs) -> Result<()> {
     } else {
         None
     };
-    let backend = SvnCli {
-        credentials: Credentials {
-            username: args.username,
-            password,
-        },
-        trust_server_cert: args.trust_server_cert,
+    let credentials = Credentials {
+        username: args.username,
+        password,
     };
+    let backend = SvnCli::new(credentials, args.trust_server_cert);
 
     let url = args.url.trim_end_matches('/').to_owned();
     let info = backend
@@ -97,7 +97,7 @@ fn mount(args: MountArgs) -> Result<()> {
     let (stop, stopped) = mpsc::channel();
     let ended = stop.clone();
     ctrlc::set_handler(move || {
-        let _ = stop.send(());
+        let _ = stop.send(Stop::Ended);
     })?;
 
     let location = Location {
@@ -160,29 +160,36 @@ fn mount(args: MountArgs) -> Result<()> {
 
     // Nothing uses the store any more. Also after a failed mount, which may have reused a cache.
     let saved_dirs = store.saved_dirs();
-    if !saved_dirs.is_empty()
-        && let Err(e) = cache.keep(location, args.evict_after, saved_dirs)
-    {
+    if saved_dirs.is_empty() {
+        drop(cache);
+    } else if let Err(e) = cache.keep(location, args.evict_after, saved_dirs) {
         tracing::warn!("{e:#}");
     }
-    result
+    let stop = result?;
+    for stop in std::iter::once(stop).chain(stopped.try_iter()) {
+        if let Stop::Requested(request) = stop {
+            request.finish();
+        }
+    }
+    Ok(())
 }
 
-/// Mounts the filesystem and serves it until it is unmounted or told to stop.
+/// Mounts the filesystem and serves it until it is unmounted or told to stop. When this returns,
+/// the mount and its socket are gone.
 fn serve<B: SvnBackend + 'static>(
     store: &Arc<ContentStore<B>>,
     info: MountInfo,
     config: &Config,
     evict_after: Duration,
-    ended: mpsc::Sender<()>,
-    stopped: &mpsc::Receiver<()>,
-) -> Result<()> {
+    stop: mpsc::Sender<Stop>,
+    stopped: &mpsc::Receiver<Stop>,
+) -> Result<Stop> {
     // Locals are dropped in reverse order of declaration: session, control server, reaper.
     let _reaper = (!evict_after.is_zero()).then(|| Reaper::spawn(Arc::clone(store), evict_after));
     let _control;
 
     let mountpoint = info.mountpoint.clone();
-    let filesystem = fs::SvnFs::new(Arc::clone(store), ended);
+    let filesystem = fs::SvnFs::new(Arc::clone(store), stop.clone());
     let _session = Session::new(filesystem, &mountpoint, config)
         .with_context(|| format!("cannot mount on {}", mountpoint.display()))?
         .spawn()?;
@@ -192,31 +199,63 @@ fn serve<B: SvnBackend + 'static>(
     );
 
     _control = control::runtime_dir()
-        .and_then(|dir| ControlServer::start(&dir, info, Arc::clone(store)))
+        .and_then(|dir| ControlServer::start(&dir, info, Arc::clone(store), stop))
         .inspect_err(|e| {
             tracing::warn!("other fuse-svn commands will not see this mount: {e:#}");
         })
         .ok();
 
-    stopped.recv().context("signal handler vanished")
+    let stop = stopped.recv().context("signal handler vanished")?;
+    // The session ends only after the request that it is working on, which may wait for a fetch.
+    store.cancel();
+    Ok(stop)
 }
 
 /// The running mounts, or only the one containing `dir`.
 fn select_mounts(dir: Option<&Path>) -> Result<Vec<RunningMount>> {
+    match dir {
+        None => control::discover(&control::runtime_dir()?),
+        Some(dir) => Ok(vec![locate(dir)?.0]),
+    }
+}
+
+/// The running mount containing `path`, and the rest of `path` relative to its mount point.
+///
+/// Resolving a path inside a mount, or a mount point, counts as an access there, which would keep
+/// directories from being idle, and hangs while the mount is fetching. So links are resolved one
+/// by one and only up to the mount point, unless the rest of the path contains `..`.
+fn locate(path: &Path) -> Result<(RunningMount, PathBuf)> {
     let mounts = control::discover(&control::runtime_dir()?)?;
-    let Some(dir) = dir else {
-        return Ok(mounts);
+    let find = |path: &Path| {
+        let mount = control::find_mount(&mounts, path)?;
+        let inside = path.strip_prefix(&mount.status.info.mountpoint).ok()?;
+        Some((mount.clone(), inside.to_owned()))
     };
-    // Resolving a path inside a mount counts as an access there, which would keep directories from
-    // being idle, and may hang. So it is only done if the path as given does not name a mount.
-    let path = std::path::absolute(dir)?;
-    let is_plain = !path.components().any(|c| c == Component::ParentDir);
-    is_plain
-        .then(|| control::find_mount(&mounts, &path))
+    let is_plain = |path: &Path| !path.components().any(|c| c == Component::ParentDir);
+    let absolute = std::path::absolute(path)?;
+    let resolve = || {
+        let mut resolved = PathBuf::new();
+        let mut rest = absolute.components();
+        while let Some(component) = rest.next() {
+            if component == Component::ParentDir {
+                resolved.pop();
+            } else {
+                resolved.push(component);
+            }
+            if is_plain(rest.as_path())
+                && let Some((mount, inside)) = find(&resolved)
+            {
+                return Some((mount, inside.components().chain(rest).collect()));
+            }
+            resolved = resolved.canonicalize().ok()?;
+        }
+        find(&resolved)
+    };
+    is_plain(&absolute)
+        .then(|| find(&absolute))
         .flatten()
-        .or_else(|| control::find_mount(&mounts, &path.canonicalize().ok()?))
-        .map(|m| vec![m.clone()])
-        .with_context(|| format!("{} is not inside a running mount", dir.display()))
+        .or_else(resolve)
+        .with_context(|| format!("{} is not inside a running mount", path.display()))
 }
 
 fn show(
@@ -232,6 +271,25 @@ fn show(
         render(&statuses, unix_now())
     };
     println!("{output}");
+    Ok(())
+}
+
+/// Has the mount load everything at or below `path` into its cache.
+fn fetch(path: &Path) -> Result<()> {
+    let (mount, inside) = locate(path)?;
+    let fetched = mount.fetch(&inside)?;
+    // Joining an empty path would append a slash.
+    let dir: PathBuf = (mount.status.info.mountpoint.components())
+        .chain(Path::new(&fetched.dir).components())
+        .collect();
+    println!("{}: {}", dir.display(), cli::render_fetched(&fetched));
+    Ok(())
+}
+
+fn unmount(dir: &Path) -> Result<()> {
+    let (mount, _) = locate(dir)?;
+    mount.unmount()?;
+    println!("{}: unmounted", mount.status.info.mountpoint.display());
     Ok(())
 }
 
