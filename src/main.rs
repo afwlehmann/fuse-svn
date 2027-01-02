@@ -1,5 +1,5 @@
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use fuser::{Config, MountOption, Session};
 
 use fuse_svn::content::{ContentStore, Reaper, Settings};
 use fuse_svn::fs;
-use fuse_svn::svn::{Credentials, SvnBackend, SvnCli, encode_url_path};
+use fuse_svn::svn::{Credentials, RepoInfo, SvnBackend, SvnCli, encode_url_path};
 use fuse_svn::tree::Tree;
 
 /// Mount a Subversion URL as a lean, read-only filesystem.
@@ -104,12 +104,7 @@ fn main() -> Result<()> {
     ));
     tracing::info!("{} entries", entries.len());
 
-    let cache_root = args
-        .cache_dir
-        .unwrap_or_else(default_cache_dir)
-        .join(&info.uuid)
-        .join(encode_url_path(&info.relative_url))
-        .join(format!("r{}", info.revision));
+    let cache_root = cache_root(&args.cache_dir.unwrap_or_else(default_cache_dir), &info)?;
     let settings = Settings {
         batch_window: args.batch_window,
         max_batch_bytes: args.max_batch_bytes,
@@ -154,10 +149,54 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// The directory dedicated to this mount. It is deleted recursively on start and on unmount, so
+/// anything that is not strictly inside `cache_dir` is refused.
+fn cache_root(cache_dir: &Path, info: &RepoInfo) -> Result<PathBuf> {
+    let root = cache_dir
+        .join(&info.uuid)
+        .join(encode_url_path(&info.relative_url))
+        .join(format!("r{}", info.revision));
+    let is_inside = root.strip_prefix(cache_dir).is_ok_and(|inner| {
+        inner
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    });
+    if !is_inside {
+        bail!(
+            "cache path {} is outside the cache directory {}",
+            root.display(),
+            cache_dir.display()
+        );
+    }
+    Ok(root)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, cache_root};
     use clap::CommandFactory;
+    use fuse_svn::svn::RepoInfo;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn cache_root_stays_inside_cache_dir() {
+        let root = |uuid: &str, relative_url: &str| {
+            let info = RepoInfo {
+                uuid: uuid.to_owned(),
+                relative_url: relative_url.to_owned(),
+                revision: 7,
+            };
+            cache_root(Path::new("/cache"), &info)
+        };
+        assert_eq!(
+            root("abc-123", "^/trunk").unwrap(),
+            PathBuf::from("/cache/abc-123/%5E/trunk/r7")
+        );
+        assert!(root("abc-123", "/home/alice/data").is_err());
+        assert!(root("abc-123", "^/../../../data").is_err());
+        assert!(root("/data", "^/trunk").is_err());
+        assert!(root("..", "^/trunk").is_err());
+    }
 
     #[test]
     fn man_page_version_matches_cargo() {

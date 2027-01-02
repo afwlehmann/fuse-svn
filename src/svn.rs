@@ -235,9 +235,14 @@ pub fn parse_info(xml: &str) -> Result<RepoInfo> {
     if uuid.is_empty() || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         bail!("invalid repository UUID {uuid:?}");
     }
-    // `relative_url` becomes part of the cache path, so it must not climb out of it.
-    let relative = info.entry.relative_url.trim_start_matches("^/");
-    if relative.split('/').any(|c| c == "." || c == "..") {
+    // `relative_url` becomes part of the cache path, so it must not climb out of it. The `^/`
+    // prefix also keeps it from being absolute, which would replace the cache directory.
+    let is_contained = info
+        .entry
+        .relative_url
+        .strip_prefix("^/")
+        .is_some_and(|path| !path.split('/').any(|c| c == "." || c == ".."));
+    if !is_contained {
         bail!("invalid relative URL {:?}", info.entry.relative_url);
     }
     Ok(RepoInfo {
@@ -419,6 +424,9 @@ mod tests {
         assert!(parse_info(&info("../../x", "^/trunk")).is_err());
         assert!(parse_info(&info("", "^/trunk")).is_err());
         assert!(parse_info(&info("abc-123", "^/../x")).is_err());
+        assert!(parse_info(&info("abc-123", "/home/alice/data")).is_err());
+        assert!(parse_info(&info("abc-123", "trunk")).is_err());
+        assert!(parse_info(&info("abc-123", "^/")).is_ok());
     }
 
     #[test]
