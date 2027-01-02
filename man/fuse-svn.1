@@ -389,9 +389,16 @@ Unmount with Ctrl\-C in the foreground process, or:
 .nf
 fuse\-svn unmount /mnt/trunk
 fusermount3 \-u /mnt/trunk    # Linux
-umount /mnt/trunk            # macOS
+umount /mnt/trunk            # macOS, may hang
 .fi
 .RE
+.PP
+On macOS,
+.B umount
+occasionally hangs for five minutes, because the mount may end before macOS has
+finished unmounting.
+.B "fuse\-svn unmount"
+and Ctrl\-C are not affected.
 .PP
 Show the statistics of one mount, then free everything that was idle for a
 minute:

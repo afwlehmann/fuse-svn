@@ -15,7 +15,8 @@ fuse-svn mount --evict-after 5m https://svn.example.com/repo/trunk /mnt/trunk
 
 Main options: `-r/--revision` (default HEAD), `--evict-after` (default `10m`, `0s` disables),
 `--cache-dir`, `--username`, `--password-from-stdin`. See `man fuse-svn` for all of them.
-Unmount with `fuse-svn unmount`, Ctrl-C, `fusermount3 -u` (Linux) or `umount` (macOS).
+Unmount with `fuse-svn unmount`, Ctrl-C or `fusermount3 -u` (Linux). On macOS, avoid `umount`: it
+occasionally hangs for five minutes.
 
 ## Managing Running Mounts
 
