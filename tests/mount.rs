@@ -7,9 +7,11 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
+use std::iter;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -102,8 +104,11 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> Command {
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = iter::once(self.root.join("bin")).chain(std::env::split_paths(&path));
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_fuse-svn"));
         cmd.args(args)
+            .env("PATH", std::env::join_paths(dirs).unwrap())
             .env("FUSE_SVN_RUNTIME_DIR", self.root.join("run"))
             .env("FUSE_SVN_CACHE_DIR", self.root.join("cache"));
         cmd
@@ -141,6 +146,28 @@ impl Env {
             mount.find("list")
         });
         mount
+    }
+
+    /// From now on, exports of new mounts hang for as long as the returned file exists. They create
+    /// the other one when they start.
+    fn hold_exports(&self) -> (PathBuf, PathBuf) {
+        let (hold, started) = (self.root.join("hold"), self.root.join("started"));
+        let path = std::env::var_os("PATH").unwrap();
+        let svn = std::env::split_paths(&path)
+            .map(|dir| dir.join("svn"))
+            .find(|svn| svn.is_file())
+            .unwrap();
+        let script = format!(
+            "#!/bin/sh\ncase \" $* \" in *' export '*)\n  : > '{}'\n  while [ -e '{}' ]; do sleep 0.05; done;;\nesac\nexec '{}' \"$@\"\n",
+            started.display(),
+            hold.display(),
+            svn.display()
+        );
+        let wrapper = self.root.join("bin/svn");
+        fs::create_dir(self.root.join("bin")).unwrap();
+        fs::write(&wrapper, script).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        (hold, started)
     }
 
     fn sockets(&self) -> Vec<PathBuf> {
@@ -352,6 +379,38 @@ fn fetched_content_is_read_without_export() {
     assert_eq!(mount.read("dir/with space/c.txt"), "gamma\n");
     let stats = mount.status().stats;
     assert_eq!((stats.exports, stats.misses), (1, 0));
+}
+
+#[test]
+#[ignore = "needs the privilege to mount; run with --ignored"]
+fn fetch_does_not_hold_up_other_accesses() {
+    let env = Env::new();
+    let (hold, started) = env.hold_exports();
+    let mount = env.mount("mnt");
+    assert_eq!(mount.read("a.txt"), "alpha\n");
+
+    fs::remove_file(&started).unwrap();
+    File::create(&hold).unwrap();
+    thread::scope(|scope| {
+        let waiting = scope.spawn(|| mount.read("dir/b.txt"));
+        wait_for("the export", || started.exists().then_some(()));
+        let (done, others) = mpsc::channel();
+        let mount = &mount;
+        scope.spawn(move || {
+            // Cached by the first export, but not known to the kernel yet.
+            let script = mount.read("run.sh");
+            let listed = walk(&mount.path("many")).len();
+            let _ = done.send((script, listed));
+        });
+        let others = others.recv_timeout(DEADLINE / 4);
+        let was_waiting = !waiting.is_finished();
+        // Before anything can fail, so that no thread is left waiting.
+        fs::remove_file(&hold).unwrap();
+        assert_eq!(waiting.join().unwrap(), "beta\n");
+        let (script, listed) = others.expect("held up by the fetch");
+        assert!(was_waiting && script.contains("it runs"));
+        assert_eq!(listed, MANY_FILES);
+    });
 }
 
 #[test]

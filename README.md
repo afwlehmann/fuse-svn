@@ -102,7 +102,6 @@ executable's file name. The module therefore installs the launcher as `displayNa
 - A file larger than `--max-batch-bytes` is still fetched with its directory siblings.
 - One export covers one subtree. If a directory has many subdirectories and is larger than
   `--max-batch-bytes`, a recursive read needs at least one export for each of them.
-- While a read waits for a fetch, other accesses to the same mount wait, too.
 
 ## Development
 

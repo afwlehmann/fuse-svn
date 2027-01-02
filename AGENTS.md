@@ -47,7 +47,8 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 - Once `main` is told to stop, it calls `ContentStore::cancel` before dropping the session: running `svn` processes are killed and later ones refused, since both the session and the control server wait for requests in progress.
 - `fetch` uses the same state machine and pins what it covers until it is done. The mount sends `Working` lines meanwhile: the client gives up only on silence or a closed connection, the mount (between exports) only if its client is gone.
 - `unmount` is refused while files are open, because fuser would cut them off (forced unmount on macOS; lazy on Linux, but the process exits). It is answered by `main` after the cache is saved, so the answer means that the cleanup is complete.
-- The CLI never accesses a path inside a mount or the mount point itself if it can avoid it (`locate`): the single session thread may be blocked by a fetch.
+- The CLI never accesses a path inside a mount or the mount point itself if it can avoid it (`locate`): fetches may block all session threads.
+- Requests are handled concurrently by several session threads, so a slow fetch only holds up the reads that need it. Filesystem methods must not assume any order.
 - All repository access goes through `SvnBackend`; tests count `export` calls via a wrapper.
 - Eviction and `prune` never touch directories with open file handles, no matter how long they stay open. Idle time starts when the last handle is closed.
 - A running mount holds the lock of its cache directory, which no other mount uses meanwhile. When it ends, the cache stays, described by `state.json` (location, idle time, last access per directory).

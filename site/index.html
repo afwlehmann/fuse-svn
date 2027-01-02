@@ -269,7 +269,6 @@ nix develop -c cargo build --release
             <li>Keywords such as <code>$Id$</code> are not expanded, so that sizes stay exact.</li>
             <li>A file larger than the batch limit is still fetched together with the other files in its directory.</li>
             <li>If a directory has many subdirectories and is larger than the batch limit, a recursive read needs at least one export for each of them.</li>
-            <li>While a read waits for a fetch, other accesses to the same mount wait, too.</li>
           </ul>
         </div>
       </section>
