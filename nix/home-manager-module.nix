@@ -78,7 +78,7 @@ let
           '';
         };
         displayName = lib.mkOption {
-          type = lib.types.strMatching "[^/:\n]+";
+          type = lib.types.strMatching "[^/:\n.-][^/:\n]*";
           default = "fuse-svn Mount (${name})";
           defaultText = lib.literalExpression ''"fuse-svn Mount (''${name})"'';
           example = "Company Trunk";
@@ -132,9 +132,10 @@ let
 
   # One launcher per mount, shared by systemd and launchd: creates the mount point, then runs
   # fuse-svn in the foreground with `svn` on PATH.
-  # `exeName` is the file name of the executable: macOS lists launch agents by it.
+  # On macOS the executable is a copy named `exeName`: System Settings lists launch agents by
+  # that file name. Elsewhere the script is used as is.
   launcher =
-    name: m: exeName:
+    name: m:
     let
       script = pkgs.writeShellApplication {
         name = "fuse-svn-${name}";
@@ -147,14 +148,15 @@ let
           exec ${lib.getExe cfg.package} ${lib.escapeShellArgs (cliArguments m)}
         '';
       };
-      named = pkgs.runCommand "fuse-svn-${name}-launcher" { inherit exeName; } ''
-        install -Dm755 ${lib.getExe script} "$out/bin/$exeName"
+      named = pkgs.runCommand "fuse-svn-${name}-launcher" { inherit (m) displayName; } ''
+        install -Dm755 ${lib.getExe script} "$out/bin/$displayName"
       '';
     in
-    "${named}/bin/${exeName}";
+    if isDarwin then "${named}/bin/${m.displayName}" else lib.getExe script;
 
   serviceName = name: "fuse-svn-${name}";
   mountPoints = lib.mapAttrsToList (_: m: m.mountPoint) cfg.mounts;
+  displayNames = lib.mapAttrsToList (_: m: m.displayName) cfg.mounts;
 in
 {
   options.programs.fuse-svn = {
@@ -180,6 +182,10 @@ in
             assertion = lib.length (lib.unique mountPoints) == lib.length mountPoints;
             message = "programs.fuse-svn.mounts: every mount needs a distinct mountPoint.";
           }
+          {
+            assertion = !isDarwin || lib.length (lib.unique displayNames) == lib.length displayNames;
+            message = "programs.fuse-svn.mounts: on macOS every mount needs a distinct displayName.";
+          }
         ];
         home.packages = [ cfg.package ];
       }
@@ -193,7 +199,7 @@ in
               After = [ "network-online.target" ];
             };
             Service = {
-              ExecStart = launcher name m (serviceName name);
+              ExecStart = launcher name m;
               Restart = "on-failure";
               RestartSec = 5;
               # fusermount3 comes from the system (setuid wrapper on NixOS, /usr/bin elsewhere).
@@ -213,7 +219,7 @@ in
           lib.nameValuePair (serviceName name) {
             enable = true;
             config = {
-              ProgramArguments = [ (launcher name m m.displayName) ];
+              ProgramArguments = [ (launcher name m) ];
               RunAtLoad = true;
               KeepAlive = true;
               StandardOutPath = "${config.home.homeDirectory}/Library/Logs/${serviceName name}.log";
