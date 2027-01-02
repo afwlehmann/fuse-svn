@@ -307,7 +307,10 @@ mod tests {
     /// The overview documents need not list every option, but must show every command.
     #[test]
     fn overview_documents_show_all_commands() {
-        let documents = [("README.md", include_str!("../README.md"))];
+        let documents = [
+            ("README.md", include_str!("../README.md")),
+            ("site/index.html", include_str!("../site/index.html")),
+        ];
         let missing: Vec<String> = Cli::command()
             .get_subcommands()
             .map(|sub| format!("fuse-svn {}", sub.get_name()))
