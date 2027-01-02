@@ -29,10 +29,10 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 
 - `svn.rs` — `SvnBackend` trait + `SvnCli` (shells out to `svn`), XML parsers (pure, unit-tested).
 - `tree.rs` — immutable inode tree built from `svn list`; inode = index + 1, root = 1.
-- `content.rs` — `ContentStore`: per-directory fetch state machine, `Scan` and `plan()` (pure batching/escalation policy), cache on disk, handle table, usage `Stats`, `evict_idle`, `Reaper` thread.
+- `content.rs` — `ContentStore`: per-directory fetch state machine, `Scan` and `plan()` (pure batching/escalation policy), cache on disk, handle table, usage `Stats`, `fetch_ahead` with `plan_fetch()` (pure, for the `fetch` command), `evict_idle`, `Reaper` thread.
 - `cache.rs` — `MountCache`: locked cache directory `<cache_dir>/<id>/` (`lock`, `content/`, `state.json` while unused); `open` takes over an unused one of the same `Location` or creates one, `keep` leaves it to later mounts, `prune_unused` deletes expired ones and those of crashed mounts.
-- `control.rs` — one Unix socket per mount (`<runtime_dir>/<id>.sock`, JSON lines): `ControlServer` in the mount, `discover`/`find_mount`/`prune` for the CLI.
-- `cli.rs` — clap definitions of the subcommands `mount`, `list`, `stats`, `prune`, `erase` and rendering of their output (pure, unit-tested); part of the binary, not the library.
+- `control.rs` — one Unix socket per mount (`<runtime_dir>/<id>.sock`, JSON lines): `ControlServer` in the mount, `discover`/`find_mount` and `RunningMount` (`fetch`, `prune`, `unmount`) for the CLI. `Stop` is what ends `main`'s wait.
+- `cli.rs` — clap definitions of the subcommands `mount`, `list`, `stats`, `fetch`, `prune`, `erase`, `unmount` and rendering of their output (pure, unit-tested); part of the binary, not the library.
 - `fs.rs` — `fuser::Filesystem` adapter (no logic beyond translation).
 - `main.rs` — wires the subcommands together. Library crate is `fuse_svn` (`lib.rs`) so `tests/` can use it.
 
@@ -43,6 +43,10 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 - However a mount ends (signal, `umount`, `fusermount3 -u`), the process exits and removes its socket and saves the state of its cache: `Filesystem::destroy` wakes `main`.
 - A recursive read takes few exports in any order of traversal, but at least one per directory too large to be grouped: each fetch of a `Scan` adds evidence, which multiplies how many uncached directories `plan()` may cover. Outside the common ancestor of the requests it covers at most as many as were fetched before. Don't make escalation depend on recognising a particular order.
 - `max_batch_bytes` limits all that an escalated export transfers, including what is cached already. The batch window starts when a fetch ends and again whenever its content is used.
+- Once `main` is told to stop, it calls `ContentStore::cancel` before dropping the session: running `svn` processes are killed and later ones refused, since both the session and the control server wait for requests in progress.
+- `fetch` uses the same state machine and pins what it covers until it is done. The mount sends `Working` lines meanwhile: the client gives up only on silence or a closed connection, the mount (between exports) only if its client is gone.
+- `unmount` is refused while files are open, because fuser would cut them off (forced unmount on macOS; lazy on Linux, but the process exits). It is answered by `main` after the cache is saved, so the answer means that the cleanup is complete.
+- The CLI never accesses a path inside a mount or the mount point itself if it can avoid it (`locate`): the single session thread may be blocked by a fetch.
 - All repository access goes through `SvnBackend`; tests count `export` calls via a wrapper.
 - Eviction and `prune` never touch directories with open file handles, no matter how long they stay open. Idle time starts when the last handle is closed.
 - A running mount holds the lock of its cache directory, which no other mount uses meanwhile. When it ends, the cache stays, described by `state.json` (location, idle time, last access per directory).

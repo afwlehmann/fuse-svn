@@ -6,7 +6,7 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand};
 
 use fuse_svn::cache::Removed;
-use fuse_svn::content::{Evicted, Stats};
+use fuse_svn::content::{Evicted, Fetched, Stats};
 use fuse_svn::control::MountStatus;
 
 pub const NO_MOUNTS: &str = "no running mounts";
@@ -36,6 +36,15 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Load everything at or below a path into the cache ahead of use.
+    ///
+    /// Content is cached per directory, so a file stands for all files directly in its
+    /// directory. Fetched content is freed again once it is idle for the --evict-after of the
+    /// mount.
+    Fetch {
+        /// File or directory inside a running mount.
+        path: PathBuf,
+    },
     /// Free cached content that has not been used for a while.
     ///
     /// Covers running mounts and caches left behind by earlier ones. Directories with open files
@@ -54,6 +63,13 @@ pub enum Command {
     Erase {
         #[command(flatten)]
         target: CacheTarget,
+    },
+    /// Unmount a running mount and wait until it has ended.
+    ///
+    /// Refused while files are open. The cache is kept for the next mount.
+    Unmount {
+        /// The mount containing this directory.
+        dir: PathBuf,
     },
 }
 
@@ -81,6 +97,7 @@ pub struct MountArgs {
     #[arg(long, default_value = "2s", value_parser = humantime::parse_duration)]
     pub batch_window: Duration,
     /// Largest subtree (in bytes, with its cached part) fetched in one go for a recursive scan.
+    /// `fetch` splits larger ones if that does not take too many exports.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     pub max_batch_bytes: u64,
     /// Subversion user name.
@@ -245,7 +262,23 @@ pub fn render_evicted(evicted: &Evicted) -> String {
     );
     match evicted.dirs_in_use {
         0 => freed,
-        n => format!("{freed} (kept {} with open files)", directories(n)),
+        n => format!("{freed} (kept {} in use)", directories(n)),
+    }
+}
+
+pub fn render_fetched(fetched: &Fetched) -> String {
+    let fetched_now = format!(
+        "fetched {}, {}",
+        files(fetched.files),
+        human_bytes(fetched.bytes)
+    );
+    match fetched.files_cached {
+        0 => fetched_now,
+        n => format!(
+            "{fetched_now} (cached already: {}, {})",
+            files(n),
+            human_bytes(fetched.bytes_cached)
+        ),
     }
 }
 
@@ -362,6 +395,25 @@ MOUNT POINT   URL                            REVISION  UPTIME  CACHED
     }
 
     #[test]
+    fn fetched_content_is_summarised() {
+        let fetched = Fetched {
+            files: 2,
+            bytes: 1024,
+            ..Fetched::default()
+        };
+        assert_eq!(render_fetched(&fetched), "fetched 2 files, 1.0 KiB");
+        let partly = Fetched {
+            files_cached: 1,
+            bytes_cached: 3,
+            ..fetched
+        };
+        assert_eq!(
+            render_fetched(&partly),
+            "fetched 2 files, 1.0 KiB (cached already: 1 file, 3 B)"
+        );
+    }
+
+    #[test]
     fn freed_content_is_summarised() {
         let evicted = Evicted {
             dirs: 2,
@@ -376,7 +428,7 @@ MOUNT POINT   URL                            REVISION  UPTIME  CACHED
         };
         assert_eq!(
             render_evicted(&in_use),
-            "freed 12 files, 1.0 KiB (kept 1 directory with open files)"
+            "freed 12 files, 1.0 KiB (kept 1 directory in use)"
         );
         let removed = Removed {
             caches: 1,

@@ -1,7 +1,8 @@
 //! Control channel between the CLI and running mounts.
 //!
 //! Every mount listens on the Unix socket `<runtime_dir>/<id>.sock`. A client sends one
-//! [`Request`] as a JSON line and receives one [`Response`] as a JSON line.
+//! [`Request`] as a JSON line and receives one [`Response`] as a JSON line, possibly after some
+//! [`Response::Working`].
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, Permissions};
@@ -12,21 +13,31 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::content::{ContentStore, Evicted, Stats};
+use crate::content::{ContentStore, Evicted, Fetched, Plan, Stats};
 use crate::svn::SvnBackend;
+use crate::tree::{NodeKind, ROOT, Tree};
 
 /// How long the server waits for a client, and a client for a status.
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Deleting a large cache may take a while.
 const PRUNE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often a mount reports that it is still working on a fetch.
+const WORKING_INTERVAL: Duration = Duration::from_secs(2);
+/// A mount that is silent for this long during a fetch hangs. If it ends, the connection does, too.
+const FETCH_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Includes the time that the kernel connection is given to end if the mount is in use.
+const UNMOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+const MOUNT_ENDED: &str = "the mount has ended without an answer";
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_REQUEST_BYTES: usize = 4096;
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
@@ -63,13 +74,44 @@ pub enum Request {
     Prune {
         idle: Option<Duration>,
     },
+    /// Cache everything at or below `path`, which is relative to the mount point. For a file,
+    /// cache the files of its directory.
+    Fetch {
+        path: PathBuf,
+    },
+    /// End the mount, unless files are open.
+    Unmount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Status(MountStatus),
     Pruned(Evicted),
+    Fetched(Fetched),
+    /// Sent once nothing is left of the mount but its process, which is about to exit.
+    Unmounted,
+    /// Precedes the actual response if that takes long.
+    Working,
     Error(String),
+}
+
+/// Why a mount is to end.
+#[derive(Debug)]
+pub enum Stop {
+    /// By a signal, or because somebody has unmounted the filesystem.
+    Ended,
+    Requested(UnmountRequest),
+}
+
+/// A client that waits for the end of the mount. Dropping it tells the client of a failure.
+#[derive(Debug)]
+pub struct UnmountRequest(UnixStream);
+
+impl UnmountRequest {
+    /// To be called when the cleanup is complete.
+    pub fn finish(self) {
+        log_failure(respond(&self.0, &Response::Unmounted));
+    }
 }
 
 /// Serves control requests in the background; stops and removes the socket when dropped.
@@ -81,10 +123,13 @@ pub struct ControlServer {
 }
 
 impl ControlServer {
+    /// Requests to unmount go to `unmount`, and are answered by its receiver. When the server
+    /// stops, it cancels all fetches of `store`.
     pub fn start<B: SvnBackend + 'static>(
         runtime_dir: &Path,
         info: MountInfo,
         store: Arc<ContentStore<B>>,
+        unmount: Sender<Stop>,
     ) -> Result<ControlServer> {
         let socket = runtime_dir.join(format!("{}.sock", info.id));
         let len = socket.as_os_str().as_bytes().len();
@@ -100,7 +145,7 @@ impl ControlServer {
         let listener =
             bind(&socket).with_context(|| format!("cannot listen on {}", socket.display()))?;
         let thread = thread::spawn(move || {
-            if let Err(e) = serve(&listener, &StopSignal(stopped), &info, &store) {
+            if let Err(e) = serve(&listener, &StopSignal(stopped), &info, &store, &unmount) {
                 tracing::error!("control socket failed: {e}");
             }
         });
@@ -230,13 +275,14 @@ impl StopSignal {
     }
 }
 
-/// Handles one connection after the other until stopped. Only pruning, which may take long, runs
-/// on the side, so that the mount keeps answering status requests meanwhile.
+/// Handles one connection after the other until stopped. Only pruning and fetching, which may
+/// take long, run on the side, so that the mount keeps answering other requests meanwhile.
 fn serve<B: SvnBackend>(
     listener: &UnixListener,
     stop: &StopSignal,
     info: &MountInfo,
     store: &ContentStore<B>,
+    unmount: &Sender<Stop>,
 ) -> io::Result<()> {
     thread::scope(|scope| {
         while stop.wait(Some(listener.as_fd()), None)? != Wait::Stopped {
@@ -265,12 +311,75 @@ fn serve<B: SvnBackend>(
                     });
                     Ok(())
                 }
+                Ok(Some(Request::Fetch { path })) => match resolve(store.tree(), &path) {
+                    Ok(what) => {
+                        scope.spawn(move || log_failure(fetch(&client, store, what)));
+                        Ok(())
+                    }
+                    Err(e) => respond(&client, &Response::Error(format!("{e:#}"))),
+                },
+                Ok(Some(Request::Unmount)) => match store.stats().open_files {
+                    0 => Ok(unmount.send(Stop::Requested(UnmountRequest(client)))?),
+                    n => {
+                        let reason = "close them, or stop the mount process to unmount anyway";
+                        respond(
+                            &client,
+                            &Response::Error(format!("{n} open file(s); {reason}")),
+                        )
+                    }
+                },
                 Err(e) => respond(&client, &Response::Error(format!("{e:#}"))),
             });
             log_failure(result);
         }
+        // The scope waits for running fetches.
+        store.cancel();
         Ok(())
     })
+}
+
+/// What to fetch for `path`, which is relative to the root of `tree`. Content is cached per
+/// directory, so a file stands for all files next to it.
+fn resolve(tree: &Tree, path: &Path) -> Result<Plan> {
+    let found = path.components().try_fold(ROOT, |dir, component| {
+        let Component::Normal(name) = component else {
+            bail!("{} is not a path inside the mount", path.display());
+        };
+        name.to_str()
+            .and_then(|name| tree.lookup(dir, name))
+            .with_context(|| {
+                format!(
+                    "no such file or directory: {} (symbolic links are not followed)",
+                    path.display()
+                )
+            })
+    })?;
+    let node = tree.get(found).context("no such inode")?;
+    Ok(match node.kind {
+        NodeKind::Dir => Plan::Subtree(found),
+        NodeKind::File | NodeKind::Symlink => Plan::DirFiles(node.parent),
+    })
+}
+
+/// Fetches on behalf of `client`, which hears regularly that this is still going on. Gives up
+/// after the current export if the client has gone.
+fn fetch<B: SvnBackend>(client: &UnixStream, store: &ContentStore<B>, what: Plan) -> Result<()> {
+    let is_abandoned = AtomicBool::new(false);
+    let fetched = thread::scope(|scope| {
+        let (_done, done) = mpsc::channel::<()>();
+        let is_abandoned = &is_abandoned;
+        scope.spawn(move || {
+            while done.recv_timeout(WORKING_INTERVAL) == Err(RecvTimeoutError::Timeout) {
+                if respond(client, &Response::Working).is_err() {
+                    is_abandoned.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        store.fetch_ahead(what, || is_abandoned.load(Ordering::Relaxed))
+    });
+    let response = fetched.map_or_else(|e| Response::Error(format!("{e:#}")), Response::Fetched);
+    respond(client, &response)
 }
 
 fn prepare_client(client: &UnixStream) -> Result<()> {
@@ -324,16 +433,32 @@ fn json_line(message: &impl Serialize) -> Result<Vec<u8>> {
     Ok(line)
 }
 
-/// Sends a request and waits for its response; `Response::Error` becomes an error.
+/// Sends a request and waits for its response; `Response::Error` becomes an error. Each
+/// `Response::Working` starts the timeout anew.
 fn ask(mut stream: &UnixStream, request: &Request, timeout: Duration) -> Result<Response> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     stream.set_read_timeout(Some(timeout))?;
     stream.write_all(&json_line(request)?)?;
-    let mut line = Vec::new();
-    BufReader::new(stream.take(MAX_RESPONSE_BYTES)).read_until(b'\n', &mut line)?;
-    match serde_json::from_slice(&line).context("malformed response")? {
-        Response::Error(e) => bail!("mount reported: {e}"),
-        response => Ok(response),
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = Vec::new();
+        match (&mut reader)
+            .take(MAX_RESPONSE_BYTES)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) => bail!(MOUNT_ENDED),
+            // What Linux reports if the mount ended before it read the request.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => bail!(MOUNT_ENDED),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                bail!("no answer within {}", humantime::format_duration(timeout))
+            }
+            result => result?,
+        };
+        match serde_json::from_slice(&line).context("malformed response")? {
+            Response::Working => {}
+            Response::Error(e) => bail!("mount reported: {e}"),
+            response => return Ok(response),
+        }
     }
 }
 
@@ -346,17 +471,39 @@ pub struct RunningMount {
 
 impl RunningMount {
     pub fn prune(&self, idle: Option<Duration>) -> Result<Evicted> {
+        match self.request("prune", &Request::Prune { idle }, PRUNE_TIMEOUT)? {
+            Response::Pruned(evicted) => Ok(evicted),
+            other => bail!("unexpected response {other:?}"),
+        }
+    }
+
+    /// Has the mount cache everything at or below `path`, which is relative to the mount point.
+    /// Takes as long as it needs, provided that the mount keeps working on it.
+    pub fn fetch(&self, path: &Path) -> Result<Fetched> {
+        let request = Request::Fetch { path: path.into() };
+        match self.request("fetch from", &request, FETCH_SILENCE_TIMEOUT)? {
+            Response::Fetched(fetched) => Ok(fetched),
+            other => bail!("unexpected response {other:?}"),
+        }
+    }
+
+    /// Ends the mount and waits until it has cleaned up.
+    pub fn unmount(&self) -> Result<()> {
+        match self.request("end", &Request::Unmount, UNMOUNT_TIMEOUT)? {
+            Response::Unmounted => Ok(()),
+            other => bail!("unexpected response {other:?}"),
+        }
+    }
+
+    fn request(&self, action: &str, request: &Request, timeout: Duration) -> Result<Response> {
         let failed = || {
             format!(
-                "cannot prune the mount at {}",
+                "cannot {action} the mount at {}",
                 self.status.info.mountpoint.display()
             )
         };
         let stream = UnixStream::connect(&self.socket).with_context(failed)?;
-        match ask(&stream, &Request::Prune { idle }, PRUNE_TIMEOUT).with_context(failed)? {
-            Response::Pruned(evicted) => Ok(evicted),
-            other => bail!("{}: unexpected response {other:?}", failed()),
-        }
+        ask(&stream, request, timeout).with_context(failed)
     }
 }
 
@@ -514,6 +661,70 @@ mod tests {
         };
         let line = json_line(&request).unwrap();
         assert_eq!(serde_json::from_slice::<Request>(&line).unwrap(), request);
+    }
+
+    #[test]
+    fn paths_resolve_to_directories_inside_the_tree() {
+        let tree = crate::tree::tests::sample();
+        let resolved = |path: &str| {
+            resolve(&tree, Path::new(path))
+                .map(|plan| match plan {
+                    Plan::DirFiles(dir) => format!("{}/*", tree.path(dir)),
+                    Plan::Subtree(dir) => format!("{}/**", tree.path(dir)),
+                })
+                .map_err(|e| e.to_string())
+        };
+        for (path, plan) in [
+            ("", "/**"),
+            ("run.sh", "/*"),
+            ("link", "/*"),
+            ("src/", "src/**"),
+            ("src/main.c", "src/*"),
+            ("src/lib", "src/lib/**"),
+        ] {
+            assert_eq!(resolved(path).as_deref(), Ok(plan), "{path:?}");
+        }
+        for path in ["..", "src/..", "src/../../x", "/", "/src"] {
+            assert!(resolved(path).unwrap_err().contains("not a path inside"));
+        }
+        for path in ["missing", "src/main.c/x", "link/x"] {
+            assert!(resolved(path).unwrap_err().contains("no such file"));
+        }
+    }
+
+    /// The response of a mount that sends `lines` at an interval of 20 ms and then hangs or ends.
+    fn answer(lines: &[&str], hangs: bool, timeout: Duration) -> Result<Response> {
+        let (client, mut mount) = UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                for line in lines {
+                    thread::sleep(Duration::from_millis(20));
+                    writeln!(mount, "{line}").unwrap();
+                }
+                if hangs {
+                    let _ = BufReader::new(mount).read_to_end(&mut Vec::new());
+                }
+            });
+            let response = ask(&client, &Request::Unmount, timeout);
+            drop(client);
+            response
+        })
+    }
+
+    #[test]
+    fn client_waits_for_a_working_mount_only() {
+        let working = [r#""Working""#; 20];
+        let finished = [&working[..], &[r#""Unmounted""#]].concat();
+        let timeout = Duration::from_millis(200);
+        let response = answer(&finished, false, timeout).unwrap();
+        assert_eq!(response, Response::Unmounted);
+        let dead = answer(&working[..2], false, timeout).unwrap_err();
+        assert!(dead.to_string().contains("has ended"), "{dead}");
+        let hanging = answer(&working[..2], true, timeout).unwrap_err();
+        assert!(
+            hanging.to_string().contains("no answer within"),
+            "{hanging}"
+        );
     }
 
     #[test]

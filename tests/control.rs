@@ -5,22 +5,63 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
 use fuse_svn::cache::{Location, MountCache, Removed, prune_unused};
-use fuse_svn::content::{ContentStore, Evicted, Settings};
-use fuse_svn::control::{ControlServer, MountInfo, Response, discover};
+use fuse_svn::content::{ContentStore, Evicted, Fetched, Plan, Settings};
+use fuse_svn::control::{ControlServer, MountInfo, Response, RunningMount, Stop, discover};
 use fuse_svn::svn::{EntryKind, ExportDepth, ListEntry, RepoInfo, SpecialPaths, SvnBackend};
-use fuse_svn::tree::{ROOT, Tree};
+use fuse_svn::tree::{Ino, ROOT, Tree};
 use tempfile::TempDir;
 
 const HOUR: Duration = Duration::from_secs(3600);
 const URL: &str = "fake://repo";
-const FILES: [(&str, &str); 2] = [("a.txt", "hello"), ("sub/b.txt", "hi")];
+const MIB: u64 = 1024 * 1024;
+const FILES: [(&str, u64); 2] = [("a.txt", 5), ("sub/b.txt", 2)];
 
-struct FakeSvn;
+/// Exports files of the given sizes, which are only pretended: each holds a few bytes at most.
+struct FakeSvn {
+    files: Vec<(&'static str, u64)>,
+    server: Arc<FakeServer>,
+}
+
+#[derive(Default)]
+struct FakeServer {
+    state: Mutex<FakeState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct FakeState {
+    /// `dir/*` for the files of a directory, `dir/**` for everything below it.
+    exports: Vec<String>,
+    is_stuck: bool,
+    is_cancelled: bool,
+}
+
+impl FakeServer {
+    fn set_stuck(&self, is_stuck: bool) {
+        self.state.lock().unwrap().is_stuck = is_stuck;
+        self.changed.notify_all();
+    }
+
+    fn exports(&self) -> Vec<String> {
+        self.state.lock().unwrap().exports.clone()
+    }
+
+    fn wait_for_export(&self) {
+        let state = self.state.lock().unwrap();
+        let (_state, timeout) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(10), |s| s.exports.is_empty())
+            .unwrap();
+        assert!(!timeout.timed_out());
+    }
+}
 
 impl SvnBackend for FakeSvn {
     fn info(&self, _: &str, _: Option<u64>) -> Result<RepoInfo> {
@@ -37,17 +78,38 @@ impl SvnBackend for FakeSvn {
 
     fn export(&self, url: &str, _: u64, depth: ExportDepth, dest: &Path) -> Result<()> {
         let dir = url[URL.len()..].trim_start_matches('/');
-        for (path, content) in FILES {
+        let pattern = match depth {
+            ExportDepth::Files => "*",
+            ExportDepth::Infinity => "**",
+        };
+        let mut state = self.server.state.lock().unwrap();
+        state.exports.push(format!("{dir}/{pattern}"));
+        self.server.changed.notify_all();
+        let state = self
+            .server
+            .changed
+            .wait_while(state, |s| s.is_stuck && !s.is_cancelled)
+            .unwrap();
+        if state.is_cancelled {
+            bail!("cancelled");
+        }
+        drop(state);
+        for (path, size) in &self.files {
             let Ok(rel) = Path::new(path).strip_prefix(dir) else {
                 continue;
             };
             if depth == ExportDepth::Infinity || rel.components().count() == 1 {
                 let target = dest.join(rel);
                 fs::create_dir_all(target.parent().unwrap())?;
-                fs::write(target, content)?;
+                fs::write(target, vec![b'x'; usize::try_from(*size)?.min(10)])?;
             }
         }
         Ok(())
+    }
+
+    fn cancel(&self) {
+        self.server.state.lock().unwrap().is_cancelled = true;
+        self.server.changed.notify_all();
     }
 }
 
@@ -55,17 +117,30 @@ impl SvnBackend for FakeSvn {
 struct Mount {
     server: ControlServer,
     store: Arc<ContentStore<FakeSvn>>,
+    svn: Arc<FakeServer>,
+    stopped: Receiver<Stop>,
     cache: MountCache,
     info: MountInfo,
     socket: PathBuf,
 }
 
 impl Mount {
-    /// Accesses `a.txt`, which caches the top-level directory.
-    fn fill_cache(&self) {
-        let file = self.store.tree().lookup(ROOT, "a.txt").unwrap();
+    /// Accesses `path`, which caches its directory.
+    fn read(&self, path: &str) {
+        let file = self.file(path);
         let handle = self.store.open(file).unwrap();
         self.store.release(file, handle);
+    }
+
+    fn file(&self, path: &str) -> Ino {
+        let tree = self.store.tree();
+        path.split('/')
+            .fold(ROOT, |dir, name| tree.lookup(dir, name).unwrap())
+    }
+
+    /// Accesses `a.txt`, which caches the top-level directory.
+    fn fill_cache(&self) {
+        self.read("a.txt");
     }
 
     fn unmount(self) {
@@ -95,20 +170,35 @@ fn location() -> Location {
     }
 }
 
+/// The mount as seen by the command line.
+fn running(tmp: &TempDir) -> RunningMount {
+    discover(&runtime_dir(tmp)).unwrap().remove(0)
+}
+
 fn mount(tmp: &TempDir, mountpoint: &str) -> Mount {
+    mount_files(tmp, mountpoint, &FILES)
+}
+
+fn mount_files(tmp: &TempDir, mountpoint: &str, files: &[(&'static str, u64)]) -> Mount {
     let entry = |path: &str, kind, size| ListEntry {
         path: path.into(),
         kind,
         size,
         mtime: UNIX_EPOCH,
     };
-    let entries: Vec<ListEntry> = std::iter::once(entry("sub", EntryKind::Dir, 0))
-        .chain(FILES.map(|(path, content)| entry(path, EntryKind::File, content.len() as u64)))
+    let entries: Vec<ListEntry> = files
+        .iter()
+        .map(|(path, size)| entry(path, EntryKind::File, *size))
         .collect();
     let tree = Tree::build(&entries, &SpecialPaths::default(), UNIX_EPOCH);
     let (cache, saved_dirs) = MountCache::open(&tmp.path().join("cache"), &location()).unwrap();
+    let svn = Arc::new(FakeServer::default());
+    let backend = FakeSvn {
+        files: files.to_vec(),
+        server: Arc::clone(&svn),
+    };
     let store = ContentStore::new(
-        FakeSvn,
+        backend,
         Arc::new(tree),
         URL.into(),
         7,
@@ -126,10 +216,14 @@ fn mount(tmp: &TempDir, mountpoint: &str) -> Mount {
         cache_dir: cache.content_dir(),
         started_at: 1,
     };
-    let server = ControlServer::start(&runtime_dir(tmp), info.clone(), store.clone()).unwrap();
+    let (stop, stopped) = mpsc::channel();
+    let server =
+        ControlServer::start(&runtime_dir(tmp), info.clone(), store.clone(), stop).unwrap();
     Mount {
         server,
         store,
+        svn,
+        stopped,
         socket: runtime_dir(tmp).join(format!("{}.sock", cache.id())),
         cache,
         info,
@@ -171,7 +265,7 @@ fn prunes_idle_content() {
     m.fill_cache();
     let file = m.cache.content_dir().join("a.txt");
 
-    let running = discover(&runtime_dir(&tmp)).unwrap().remove(0);
+    let running = running(&tmp);
     let kept = running.prune(None).unwrap();
     assert_eq!(kept, Evicted::default());
     assert!(file.exists());
@@ -252,7 +346,8 @@ fn too_long_socket_path_is_explained() {
     let tmp = tempdir();
     let m = mount(&tmp, "/mnt/a");
     let dir = tmp.path().join("x".repeat(100));
-    let error = ControlServer::start(&dir, m.info.clone(), m.store.clone()).unwrap_err();
+    let error =
+        ControlServer::start(&dir, m.info.clone(), m.store.clone(), mpsc::channel().0).unwrap_err();
     assert!(error.to_string().contains("too long"), "{error}");
     assert!(!dir.exists());
 }
@@ -294,4 +389,155 @@ fn live_cache_survives_pruning_and_is_reused_by_the_next_mount() {
         1
     );
     assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn fetches_everything_below_a_directory_once() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    let first = running(&tmp).fetch(Path::new("")).unwrap();
+    let all = Fetched {
+        files: 2,
+        bytes: 7,
+        ..Fetched::default()
+    };
+    assert_eq!(first, all);
+    assert_eq!(m.svn.exports(), ["/**"]);
+
+    let again = running(&tmp).fetch(Path::new("sub")).unwrap();
+    let cached = Fetched {
+        dir: "sub".into(),
+        files_cached: 1,
+        bytes_cached: 2,
+        ..Fetched::default()
+    };
+    assert_eq!(again, cached);
+    m.read("a.txt");
+    m.read("sub/b.txt");
+    assert_eq!(m.svn.exports().len(), 1);
+    // Fetching has left nothing pinned.
+    assert_eq!(running(&tmp).prune(Some(Duration::ZERO)).unwrap().files, 2);
+}
+
+#[test]
+fn fetching_spares_large_cached_parts() {
+    let tmp = tempdir();
+    let files = [("a/f", 1), ("a/b/f", 1), ("big/f", 300 * MIB)];
+    let m = mount_files(&tmp, "/mnt/a", &files);
+    m.read("big/f");
+    let fetched = running(&tmp).fetch(Path::new("")).unwrap();
+    assert_eq!((fetched.files, fetched.bytes), (2, 2));
+    assert_eq!((fetched.files_cached, fetched.bytes_cached), (1, 300 * MIB));
+    assert_eq!(m.svn.exports(), ["big/*", "a/**"]);
+}
+
+#[test]
+fn fetching_a_file_fetches_its_directory() {
+    let tmp = tempdir();
+    let files = [("a/f", 1), ("a/g", 1), ("a/b/f", 1)];
+    let m = mount_files(&tmp, "/mnt/a", &files);
+    let fetched = running(&tmp).fetch(Path::new("a/f")).unwrap();
+    assert_eq!((fetched.dir.as_str(), fetched.files), ("a", 2));
+    assert_eq!(m.svn.exports(), ["a/*"]);
+}
+
+#[test]
+fn invalid_paths_are_not_fetched() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    for (path, reason) in [
+        ("missing", "no such file"),
+        ("a.txt/x", "no such file"),
+        ("../etc", "not a path inside"),
+        ("sub/../../etc", "not a path inside"),
+        ("/etc", "not a path inside"),
+    ] {
+        let error = format!("{:#}", running(&tmp).fetch(Path::new(path)).unwrap_err());
+        assert!(error.contains(reason), "{path}: {error}");
+    }
+    assert!(m.svn.exports().is_empty());
+}
+
+#[test]
+fn slow_fetch_is_shared_and_blocks_nobody_else() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    let running = running(&tmp);
+    m.svn.set_stuck(true);
+    thread::scope(|scope| {
+        let whole = scope.spawn(|| running.fetch(Path::new("")).unwrap());
+        m.svn.wait_for_export();
+        let part = scope.spawn(|| running.fetch(Path::new("sub")).unwrap());
+        let (store, file) = (&m.store, m.file("sub/b.txt"));
+        let reader = scope.spawn(move || store.release(file, store.open(file).unwrap()));
+        let status = send_raw(&m.socket, b"\"Status\"\n");
+        assert!(matches!(status, Response::Status(_)), "{status:?}");
+        assert!(!whole.is_finished() && !part.is_finished() && !reader.is_finished());
+        m.svn.set_stuck(false);
+        assert_eq!(whole.join().unwrap().files, 2);
+        assert_eq!(part.join().unwrap().files_cached, 1);
+        reader.join().unwrap();
+    });
+    assert_eq!(m.svn.exports(), ["/**"]);
+}
+
+#[test]
+fn shutdown_cancels_a_slow_fetch() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    let running = running(&tmp);
+    m.svn.set_stuck(true);
+    thread::scope(|scope| {
+        let fetch = scope.spawn(|| running.fetch(Path::new("")));
+        m.svn.wait_for_export();
+        let start = Instant::now();
+        drop(m.server);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let error = format!("{:#}", fetch.join().unwrap().unwrap_err());
+        assert!(error.contains("being unmounted"), "{error}");
+    });
+    assert!(m.store.saved_dirs().is_empty());
+}
+
+#[test]
+fn abandoned_fetch_exports_nothing_more() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    assert!(m.store.fetch_ahead(Plan::Subtree(ROOT), || true).is_err());
+    assert!(m.svn.exports().is_empty());
+}
+
+#[test]
+fn unmount_waits_for_the_end_of_the_mount() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    let running = running(&tmp);
+    let receive = || m.stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    thread::scope(|scope| {
+        let unmount = scope.spawn(|| running.unmount());
+        let Stop::Requested(request) = receive() else {
+            panic!("not a request");
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!unmount.is_finished());
+        request.finish();
+        unmount.join().unwrap().unwrap();
+
+        let unmount = scope.spawn(|| running.unmount());
+        // As when the process crashes.
+        drop(receive());
+        let error = format!("{:#}", unmount.join().unwrap().unwrap_err());
+        assert!(error.contains("has ended"), "{error}");
+    });
+}
+
+#[test]
+fn unmount_is_refused_while_files_are_open() {
+    let tmp = tempdir();
+    let m = mount(&tmp, "/mnt/a");
+    let handle = m.store.open(m.file("a.txt")).unwrap();
+    let error = format!("{:#}", running(&tmp).unmount().unwrap_err());
+    assert!(error.contains("1 open file(s)"), "{error}");
+    assert!(m.stopped.try_recv().is_err());
+    m.store.release(m.file("a.txt"), handle);
 }

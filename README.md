@@ -15,21 +15,34 @@ fuse-svn mount --evict-after 5m https://svn.example.com/repo/trunk /mnt/trunk
 
 Main options: `-r/--revision` (default HEAD), `--evict-after` (default `10m`, `0s` disables),
 `--cache-dir`, `--username`, `--password-from-stdin`. See `man fuse-svn` for all of them.
-Unmount with Ctrl-C, `fusermount3 -u` (Linux) or `umount` (macOS).
+Unmount with `fuse-svn unmount`, Ctrl-C, `fusermount3 -u` (Linux) or `umount` (macOS).
 
 ## Managing Running Mounts
 
 ```
 fuse-svn list                         # running mounts
 fuse-svn stats [DIR]                  # cache usage, hit rate, fetched bytes
+fuse-svn fetch <PATH>                 # load everything at or below PATH into the cache
 fuse-svn prune [DIR] [--idle 5m]      # free idle content (default: idle for --evict-after)
 fuse-svn erase [DIR]                  # free all cached content
+fuse-svn unmount <DIR>                # unmount and wait for the end of the mount
 ```
 
 `DIR` is any path inside a mount. Without it, all mounts are covered, and `prune` and `erase` also
 free caches left behind by earlier mounts. Both report the number of files and bytes freed. They are
 safe at any time: directories with open files are kept, and everything else is fetched again when
 next read. `list` and `stats` accept `--json`.
+
+`fetch` prepares for working offline. Content is cached per directory, so a file stands for all
+files directly in its directory. What is cached already is not fetched again, unless that
+saves an export. **Fetched content is evicted like any other**: to keep it longer than 10 minutes
+without use, mount with a longer `--evict-after`, or `0s` to keep it until you free it. Interrupting
+`fetch` stops it after the current export; what has been fetched stays cached.
+
+`unmount` cancels running fetches, keeps the cache for the next mount, and is refused while files
+are open. Ctrl-C unmounts even then, and programs get errors for the files they still have open. A
+working directory inside the mount doesn't prevent unmounting. On macOS, launchd immediately restarts
+a mount managed by Home Manager.
 
 ## Architecture
 
@@ -89,6 +102,7 @@ executable's file name. The module therefore installs the launcher as `displayNa
 - A file larger than `--max-batch-bytes` is still fetched with its directory siblings.
 - One export covers one subtree. If a directory has many subdirectories and is larger than
   `--max-batch-bytes`, a recursive read needs at least one export for each of them.
+- While a read waits for a fetch, other accesses to the same mount wait, too.
 
 ## Development
 

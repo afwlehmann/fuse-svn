@@ -13,6 +13,7 @@ use fuser::{
 };
 
 use crate::content::ContentStore;
+use crate::control::Stop;
 use crate::svn::SvnBackend;
 use crate::tree::{Ino, Node, NodeKind};
 
@@ -22,13 +23,13 @@ const TTL: Duration = Duration::from_secs(3600);
 pub struct SvnFs<B> {
     store: Arc<ContentStore<B>>,
     /// Told when the session ends, no matter who unmounted the filesystem.
-    ended: Sender<()>,
+    ended: Sender<Stop>,
     uid: u32,
     gid: u32,
 }
 
 impl<B: SvnBackend> SvnFs<B> {
-    pub fn new(store: Arc<ContentStore<B>>, ended: Sender<()>) -> Self {
+    pub fn new(store: Arc<ContentStore<B>>, ended: Sender<Stop>) -> Self {
         // SAFETY: getuid/getgid are always successful and have no preconditions.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         SvnFs {
@@ -73,7 +74,7 @@ fn errno(e: &anyhow::Error) -> Errno {
 
 impl<B: SvnBackend + 'static> Filesystem for SvnFs<B> {
     fn destroy(&self) {
-        let _ = self.ended.send(());
+        let _ = self.ended.send(Stop::Ended);
     }
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {

@@ -3,10 +3,12 @@
 //! All repository access goes through the [`SvnBackend`] trait so the rest of the
 //! program (and its tests) never depend on a real `svn` binary.
 
-use std::collections::HashSet;
-use std::io::Write as _;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read, Write as _};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -59,6 +61,8 @@ pub trait SvnBackend: Send + Sync {
     fn special_paths(&self, url: &str, revision: u64) -> Result<SpecialPaths>;
     /// Export `url@revision` into `dest`, which must not exist yet.
     fn export(&self, url: &str, revision: u64, depth: ExportDepth, dest: &Path) -> Result<()>;
+    /// Called when the mount ends: lets running exports fail soon, and later ones at once.
+    fn cancel(&self) {}
 }
 
 /// Credentials passed to every `svn` invocation. The password is only ever sent via stdin.
@@ -68,14 +72,44 @@ pub struct Credentials {
     pub password: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 pub struct SvnCli {
-    pub credentials: Credentials,
-    pub trust_server_cert: bool,
+    credentials: Credentials,
+    trust_server_cert: bool,
+    running: Mutex<Running>,
+}
+
+/// The `svn` processes that [`SvnCli::cancel`] has to kill.
+#[derive(Debug, Default)]
+struct Running {
+    is_cancelled: bool,
+    /// By process id, which stays unique until the child has been waited for.
+    children: HashMap<u32, Child>,
+}
+
+fn read_all(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
 }
 
 impl SvnCli {
-    fn run(&self, args: &[&str]) -> Result<Output> {
+    pub fn new(credentials: Credentials, trust_server_cert: bool) -> SvnCli {
+        SvnCli {
+            credentials,
+            trust_server_cert,
+            running: Mutex::default(),
+        }
+    }
+
+    fn running(&self) -> MutexGuard<'_, Running> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `svn` and returns its standard output.
+    fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
         let mut cmd = Command::new("svn");
         cmd.arg("--non-interactive");
         if self.trust_server_cert {
@@ -93,23 +127,47 @@ impl SvnCli {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = cmd.spawn().context("failed to start `svn`")?;
+        let name = args.first().copied().unwrap_or_default();
+        let (pid, stdin, stdout, stderr) = {
+            // Held while starting the process, so that `cancel` cannot miss it.
+            let mut running = self.running();
+            if running.is_cancelled {
+                bail!("svn {name} was cancelled");
+            }
+            let mut child = cmd.spawn().context("failed to start `svn`")?;
+            let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+            let pid = child.id();
+            running.children.insert(pid, child);
+            (pid, pipes.0, pipes.1, pipes.2)
+        };
         // Dropping stdin afterwards closes it, so svn never waits for input.
-        let mut stdin = child.stdin.take().context("no stdin")?;
+        let mut stdin = stdin.context("no stdin")?;
         if let Some(password) = &self.credentials.password {
             // A write error means svn exited early; its status is reported below.
             let _ = writeln!(stdin, "{password}");
         }
         drop(stdin);
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
+        // Both end when svn does; until then it can be killed.
+        let (stdout, stderr) = thread::scope(|scope| {
+            let stderr = scope.spawn(|| read_all(stderr));
+            (read_all(stdout), stderr.join())
+        });
+        let (child, is_cancelled) = {
+            let mut running = self.running();
+            (running.children.remove(&pid), running.is_cancelled)
+        };
+        let status = child.context("svn vanished")?.wait()?;
+        if !status.success() {
+            if is_cancelled {
+                bail!("svn {name} was cancelled");
+            }
+            let stderr = stderr.ok().and_then(Result::ok).unwrap_or_default();
             bail!(
-                "svn {} failed: {}",
-                args.first().copied().unwrap_or(""),
-                String::from_utf8_lossy(&output.stderr).trim()
+                "svn {name} failed: {}",
+                String::from_utf8_lossy(&stderr).trim()
             );
         }
-        Ok(output)
+        Ok(stdout?)
     }
 }
 
@@ -117,19 +175,19 @@ impl SvnBackend for SvnCli {
     fn info(&self, url: &str, revision: Option<u64>) -> Result<RepoInfo> {
         let target = peg(url, revision);
         let out = self.run(&["info", "--xml", &target])?;
-        parse_info(&String::from_utf8(out.stdout)?)
+        parse_info(&String::from_utf8(out)?)
     }
 
     fn list(&self, url: &str, revision: u64) -> Result<Vec<ListEntry>> {
         let out = self.run(&["list", "-R", "--xml", &peg(url, Some(revision))])?;
-        parse_list(&String::from_utf8(out.stdout)?)
+        parse_list(&String::from_utf8(out)?)
     }
 
     fn special_paths(&self, url: &str, revision: u64) -> Result<SpecialPaths> {
         let target = peg(url, Some(revision));
         let prop = |name: &str| -> Result<HashSet<String>> {
             let out = self.run(&["propget", "-R", "--xml", name, &target])?;
-            parse_propget(&String::from_utf8(out.stdout)?, url)
+            parse_propget(&String::from_utf8(out)?, url)
         };
         Ok(SpecialPaths {
             executable: prop("svn:executable")?,
@@ -155,6 +213,15 @@ impl SvnBackend for SvnCli {
             dest,
         ])?;
         Ok(())
+    }
+
+    fn cancel(&self) {
+        let mut running = self.running();
+        running.is_cancelled = true;
+        for child in running.children.values_mut() {
+            // It fails only for a process that has ended already.
+            let _ = child.kill();
+        }
     }
 }
 
@@ -361,6 +428,14 @@ pub fn parse_svn_date(s: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_runs_after_cancelling() {
+        let svn = SvnCli::default();
+        svn.cancel();
+        let error = svn.info("file:///does/not/exist", None).unwrap_err();
+        assert_eq!(error.to_string(), "svn info was cancelled");
+    }
 
     #[test]
     fn parses_dates() {
