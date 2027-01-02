@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use fuser::{
@@ -20,15 +21,22 @@ const TTL: Duration = Duration::from_secs(3600);
 
 pub struct SvnFs<B> {
     store: Arc<ContentStore<B>>,
+    /// Told when the session ends, no matter who unmounted the filesystem.
+    ended: Sender<()>,
     uid: u32,
     gid: u32,
 }
 
 impl<B: SvnBackend> SvnFs<B> {
-    pub fn new(store: Arc<ContentStore<B>>) -> Self {
+    pub fn new(store: Arc<ContentStore<B>>, ended: Sender<()>) -> Self {
         // SAFETY: getuid/getgid are always successful and have no preconditions.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        SvnFs { store, uid, gid }
+        SvnFs {
+            store,
+            ended,
+            uid,
+            gid,
+        }
     }
 
     fn attr(&self, ino: Ino, node: &Node) -> FileAttr {
@@ -64,6 +72,10 @@ fn errno(e: &anyhow::Error) -> Errno {
 }
 
 impl<B: SvnBackend + 'static> Filesystem for SvnFs<B> {
+    fn destroy(&self) {
+        let _ = self.ended.send(());
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let tree = self.store.tree();
         let found = name

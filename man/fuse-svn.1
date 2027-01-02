@@ -2,10 +2,25 @@
 .SH NAME
 fuse-svn \- lean, read-only FUSE filesystem for Subversion
 .SH SYNOPSIS
-.B fuse-svn
+.B fuse\-svn mount
 .RI [ OPTIONS ]
-.I URL
-.I MOUNTPOINT
+.I URL MOUNTPOINT
+.br
+.B fuse\-svn list
+.RB [ \-\-json ]
+.br
+.B fuse\-svn stats
+.RI [ DIR ]
+.RB [ \-\-json ]
+.br
+.B fuse\-svn prune
+.RI [ DIR ]
+.RB [ \-\-idle
+.IR DURATION ]
+.br
+.B fuse\-svn prune \-\-stale
+.RB [ \-\-cache\-dir
+.IR DIR ]
 .SH DESCRIPTION
 .B fuse-svn
 mounts a Subversion repository location read-only.
@@ -36,12 +51,50 @@ data of its own.
 Directories without open files that have not been accessed for
 .B \-\-evict\-after
 are deleted from the cache.
+Open files are kept for as long as they stay open, without a limit; the time
+starts when the last open file of the directory is closed.
 Names, sizes and attributes stay visible, and the next read fetches the
 directory again.
 .PP
-The cache belonging to a mount is cleared at start and removed when the
-filesystem is unmounted cleanly.
-.SH ARGUMENTS
+Every mount has a private cache directory, which is deleted when the
+filesystem is unmounted.
+Several mounts of the same URL and revision do not affect each other.
+.SH COMMANDS
+.TP
+.B mount
+Mount a repository location; runs in the foreground until unmounted.
+.TP
+.B list
+List the running mounts of the current user.
+.TP
+.B stats
+Show usage figures of running mounts.
+.TP
+.B prune
+Free cached content of running mounts, or delete caches left behind by
+crashed ones.
+.PP
+Every command accepts
+.BR \-h ", " \-\-help .
+.B fuse\-svn \-V
+or
+.B \-\-version
+prints the version.
+.PP
+A
+.I DURATION
+is a value such as
+.BR 90s ,
+.B 10m
+or
+.BR 2h .
+.SH MOUNT
+Mount
+.I URL
+on
+.IR MOUNTPOINT .
+Caches left behind by crashed mounts in the same cache directory are deleted
+first.
 .TP
 .I URL
 Repository URL, including any sub-path, to mount.
@@ -51,7 +104,6 @@ client can be used.
 .TP
 .I MOUNTPOINT
 Existing, empty directory to mount on.
-.SH OPTIONS
 .TP
 .BR \-r ", " \-\-revision " " \fIN\fR
 Revision to mount.
@@ -60,11 +112,6 @@ The view never changes while mounted.
 .TP
 .BI \-\-evict\-after " DURATION"
 Free the cached content of directories idle for this long.
-Accepts values such as
-.BR 90s ,
-.B 10m
-or
-.BR 2h .
 .B 0s
 disables eviction.
 Default:
@@ -104,20 +151,75 @@ Accept untrusted server certificates.
 Allow users other than the one running
 .B fuse-svn
 to access the mount.
+.SH LIST
+Show mount point, URL, revision, uptime and cached size of every running mount.
 .TP
-.BR \-h ", " \-\-help
-Print a short help text.
+.B \-\-json
+Print a JSON array instead of a table.
+.SH STATS
+Show, for each mount, the cached and total number of directories, files and
+bytes; open files; cache hits, misses and hit rate; the number of
+.B svn export
+runs; bytes fetched; and evictions.
+Counters start at zero with the mount.
 .TP
-.BR \-V ", " \-\-version
-Print the version.
+.I DIR
+Only the mount containing this path.
+Default: all running mounts.
+It is an error if no running mount contains it.
+.TP
+.B \-\-json
+Print a JSON array with one element per mount.
+.SH PRUNE
+Free cached content of running mounts.
+Directories with open files are kept.
+Pruned content is fetched again on the next read.
+.TP
+.I DIR
+Only the mount containing this path, as a whole.
+Default: all running mounts.
+It is an error if no running mount contains it.
+.TP
+.BI \-\-idle " DURATION"
+Only free directories not accessed for this long.
+Default:
+.BR 0s ,
+which frees everything not in use.
+.TP
+.B \-\-stale
+Delete the caches that crashed mounts left behind instead; running mounts are
+not touched.
+Cannot be combined with
+.I DIR
+or
+.BR \-\-idle .
+.TP
+.BI \-\-cache\-dir " DIR"
+Cache directory to search with
+.BR \-\-stale .
+Default: as for
+.BR mount .
 .SH ENVIRONMENT
 .TP
 .B FUSE_SVN_CACHE_DIR
 Default for
 .BR \-\-cache\-dir .
 .TP
+.B FUSE_SVN_RUNTIME_DIR
+Directory of the control sockets.
+Default:
+.IR $XDG_RUNTIME_DIR/fuse\-svn ,
+or
+.I ~/.local/state/fuse\-svn
+if unset.
+.BR list ,
+.B stats
+and
+.B prune
+only find mounts that were started with the same directory.
+.TP
 .B RUST_LOG
-Log filter, for example
+Filter for the log on standard error, for example
 .B debug
 or
 .BR fuse_svn=debug .
@@ -126,16 +228,26 @@ Default:
 .TP
 .B XDG_CACHE_HOME
 Base of the default cache directory.
+.TP
+.B XDG_RUNTIME_DIR
+Base of the default directory of the control sockets.
 .SH FILES
 .TP
-.I $XDG_CACHE_HOME/fuse\-svn/<uuid>/<location>/r<revision>/
-Cached file content of one mount.
+.I $XDG_CACHE_HOME/fuse\-svn/<id>/
+Private cache of one mount:
+.I content/
+holds the fetched files,
+.I lock
+is locked while the mount is running.
+.TP
+.I $XDG_RUNTIME_DIR/fuse\-svn/<id>.sock
+Control socket of one mount, accessible only to the user running it.
 .SH EXAMPLES
 Mount trunk at HEAD and free idle directories after five minutes:
 .PP
 .RS
 .nf
-fuse\-svn \-\-evict\-after 5m https://svn.example.com/repo/trunk /mnt/trunk
+fuse\-svn mount \-\-evict\-after 5m https://svn.example.com/repo/trunk /mnt/trunk
 .fi
 .RE
 .PP
@@ -143,7 +255,7 @@ Mount a fixed revision and read the password from a file:
 .PP
 .RS
 .nf
-fuse\-svn \-r 1234 \-\-username alice \-\-password\-from\-stdin \e
+fuse\-svn mount \-r 1234 \-\-username alice \-\-password\-from\-stdin \e
     https://svn.example.com/repo /mnt/r1234 < ~/.svn\-password
 .fi
 .RE
@@ -154,6 +266,24 @@ Unmount with Ctrl\-C in the foreground process, or:
 .nf
 fusermount3 \-u /mnt/trunk    # Linux
 umount /mnt/trunk            # macOS
+.fi
+.RE
+.PP
+Show the statistics of one mount, then free what was idle for a minute in all
+mounts:
+.PP
+.RS
+.nf
+fuse\-svn stats /mnt/trunk
+fuse\-svn prune \-\-idle 1m
+.fi
+.RE
+.PP
+Delete the caches of crashed mounts:
+.PP
+.RS
+.nf
+fuse\-svn prune \-\-stale
 .fi
 .RE
 .SH PLATFORMS
@@ -178,8 +308,13 @@ A file larger than
 is still fetched together with the other files of its directory.
 .SH EXIT STATUS
 .B 0
-after a clean unmount,
-non-zero if the repository cannot be queried or the mount fails.
+on success, for
+.B mount
+after a clean unmount;
+non-zero on errors, for example if the repository cannot be queried, the mount
+fails, or
+.I DIR
+is not inside a running mount.
 .SH SEE ALSO
 .BR svn (1),
 .BR fusermount3 (1),

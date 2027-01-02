@@ -9,20 +9,42 @@ Read-only, lean FUSE filesystem for Subversion, in Rust. See `README.md` for beh
 - `nix flake check --no-build` — verify the flake; ask before the full `nix flake check`
 - Pre-commit hooks come from git-hooks.nix (nixfmt, rustfmt, ripsecrets, convco); commits use Conventional Commits.
 
+## Keep the Docs Current (mandatory)
+
+Every change that affects behaviour, commands, options, defaults, platforms, limitations or architecture updates all affected documents **in the same PR**. Work is not done before that; don't defer it or wait to be asked.
+
+| Document | Update when |
+|---|---|
+| `README.md` | commands, main options, Home Manager options, platforms, limitations or the development workflow change |
+| `man/fuse-svn.1` | any command, option, default, environment variable or file location changes |
+| `AGENTS.md` | modules, invariants, CI, release process or decisions change |
+| `docs/architecture.drawio.png` | components or their relations change (keep the embedded draw.io XML) |
+
+- Before committing, search the documents for everything you changed or removed, and correct statements that are no longer true.
+- Unit tests in `src/main.rs` fail if a command is missing from a document or an option from the man page. They can't tell whether the text is still accurate: that is your job.
+- When adding a user-facing document, add it to this table and to those tests.
+
 ## Architecture (`src/`)
 
 - `svn.rs` — `SvnBackend` trait + `SvnCli` (shells out to `svn`), XML parsers (pure, unit-tested).
 - `tree.rs` — immutable inode tree built from `svn list`; inode = index + 1, root = 1.
-- `content.rs` — `ContentStore`: per-directory fetch state machine, `plan()` (pure batching/escalation policy), cache on disk, handle table, `evict_idle`, `Reaper` thread.
+- `content.rs` — `ContentStore`: per-directory fetch state machine, `plan()` (pure batching/escalation policy), cache on disk, handle table, usage `Stats`, `evict_idle`, `Reaper` thread.
+- `cache.rs` — `MountCache`: private, locked cache directory `<cache_dir>/<id>/` (`lock`, `content/`) of one mount; `prune_stale` deletes those of crashed mounts.
+- `control.rs` — one Unix socket per mount (`<runtime_dir>/<id>.sock`, JSON lines): `ControlServer` in the mount, `discover`/`find_mount`/`prune` for the CLI.
+- `cli.rs` — clap definitions of the subcommands `mount`, `list`, `stats`, `prune` and rendering of their output (pure, unit-tested); part of the binary, not the library.
 - `fs.rs` — `fuser::Filesystem` adapter (no logic beyond translation).
-- `main.rs` — CLI wiring. Library crate is `fuse_svn` (`lib.rs`) so `tests/` can use it.
+- `main.rs` — wires the subcommands together. Library crate is `fuse_svn` (`lib.rs`) so `tests/` can use it.
 
 ## Invariants
 
 - The mounted revision is pinned; cached content is never invalidated, only evicted.
-- A directory is `Uncached → Fetching → Cached`; only the claiming thread fetches, others wait on the condvar.
+- A directory is `Uncached → Fetching → Cached → Evicting → Uncached`; only the claiming thread fetches or evicts, others wait on the condvar. The store's lock is never held while `svn` runs or while cached files are deleted.
+- However a mount ends (signal, `umount`, `fusermount3 -u`), the process exits and removes its socket and cache: `Filesystem::destroy` wakes `main`.
 - All repository access goes through `SvnBackend`; tests count `export` calls via a wrapper.
-- Eviction never touches directories with open file handles.
+- Eviction and `prune` never touch directories with open file handles, no matter how long they stay open. Idle time starts when the last handle is closed.
+- A cache directory belongs to exactly one mount, which holds its lock while running and deletes it on unmount. A free lock means the mount crashed.
+- Cached files are only deleted through the running mount (the CLI asks it over the control socket); the sole exception is stale caches.
+- Control sockets are accessible to the owning user only.
 
 ## Home Manager module
 
@@ -36,10 +58,13 @@ Read-only, lean FUSE filesystem for Subversion, in Rust. See `README.md` for beh
 
 ## CI (`.github/workflows/`)
 
-- `ci.yml`: matrix linux (job container `nixos/nix` pinned by digest) + macos (Nix installed at job start). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, `nix build`. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
+- `ci.yml`: matrix linux (`docker run` of the `nixos/nix` image pinned by digest, executing `ci/run.sh`) + macos (Nix installed at job start, same script). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, `nix build`. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
 - `release.yml`: described above; reuses `ci.yml` via `workflow_call`.
 
 ## Decisions
 
-- Hook manager: git-hooks.nix. No CI configured.
+- Hook manager: git-hooks.nix. CI: GitHub Actions, all commands through `nix develop -c` (see above).
+- The CLI is subcommands only; there is no `fuse-svn <URL> <MOUNTPOINT>` compatibility form.
+- Cache directories are per mount, not per URL and revision, so mounts of the same location never interfere; nothing is reused across mounts.
+- Logs go to stderr; stdout is reserved for command output (`--json`).
 - macOS uses fuser's `experimental-macos-nfs` feature (macOS 27+), no macFUSE.

@@ -131,7 +131,7 @@ let
     ++ lib.optional m.allowOther "--allow-other";
 
   # One launcher per mount, shared by systemd and launchd: creates the mount point, then runs
-  # fuse-svn in the foreground with `svn` on PATH.
+  # `fuse-svn mount` in the foreground with `svn` on PATH.
   # On macOS the executable is a copy named `exeName`: System Settings lists launch agents by
   # that file name. Elsewhere the script is used as is.
   launcher =
@@ -145,7 +145,7 @@ let
         ];
         text = ''
           mkdir -p ${lib.escapeShellArg m.mountPoint}
-          exec ${lib.getExe cfg.package} ${lib.escapeShellArgs (cliArguments m)}
+          exec ${lib.getExe cfg.package} mount ${lib.escapeShellArgs (cliArguments m)}
         '';
       };
       named = pkgs.runCommand "fuse-svn-${name}-launcher" { inherit (m) displayName; } ''

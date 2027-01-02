@@ -17,6 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 
 use crate::svn::{ExportDepth, SvnBackend, encode_url_path};
 use crate::tree::{Ino, NodeKind, ROOT, Tree};
@@ -36,6 +37,36 @@ impl Default for Settings {
             max_batch_bytes: 256 * 1024 * 1024,
         }
     }
+}
+
+/// Usage figures of a mount. Counters start at zero with the mount.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stats {
+    /// Directories, files (including symlinks) and content bytes of the mounted revision.
+    pub dirs_total: u64,
+    pub files_total: u64,
+    pub bytes_total: u64,
+    /// The part of the above that is cached right now.
+    pub dirs_cached: u64,
+    pub files_cached: u64,
+    pub bytes_cached: u64,
+    pub open_files: u64,
+    /// Accesses served from the cache.
+    pub hits: u64,
+    /// Accesses that had to fetch, or wait for a fetch.
+    pub misses: u64,
+    /// Number of `svn export` runs, including failed ones.
+    pub exports: u64,
+    pub bytes_fetched: u64,
+    pub dirs_evicted: u64,
+    pub bytes_evicted: u64,
+}
+
+/// What an eviction freed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evicted {
+    pub dirs: u64,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,13 +126,44 @@ enum DirState {
     Uncached,
     Fetching,
     Cached,
+    /// Its files are being deleted; accesses wait and then fetch again.
+    Evicting,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct DirInfo {
     state: DirState,
     last_access: Instant,
-    open_files: u32,
+    /// Open handles plus accesses in progress; a pinned directory is never evicted.
+    pins: u32,
+}
+
+/// Number and size of a set of directories, according to the tree.
+#[derive(Debug, Clone, Copy)]
+struct Usage {
+    dirs: u64,
+    files: u64,
+    bytes: u64,
+}
+
+impl Usage {
+    fn of(tree: &Tree, dirs: &[Ino]) -> Usage {
+        Usage {
+            dirs: dirs.len() as u64,
+            files: dirs.iter().map(|d| tree.files_in(*d).len() as u64).sum(),
+            bytes: dirs.iter().map(|d| tree.dir_bytes(*d)).sum(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Counters {
+    hits: u64,
+    misses: u64,
+    exports: u64,
+    bytes_fetched: u64,
+    dirs_evicted: u64,
+    bytes_evicted: u64,
 }
 
 #[derive(Default)]
@@ -110,7 +172,7 @@ struct Inner {
     last_fetch: Option<(Ino, Instant)>,
     handles: HashMap<u64, File>,
     next_handle: u64,
-    next_tmp: u64,
+    counters: Counters,
 }
 
 impl Inner {
@@ -122,10 +184,24 @@ impl Inner {
         let info = self.dirs.entry(dir).or_insert(DirInfo {
             state,
             last_access: now,
-            open_files: 0,
+            pins: 0,
         });
         info.state = state;
         info.last_access = now;
+    }
+
+    fn pin(&mut self, dir: Ino) {
+        if let Some(info) = self.dirs.get_mut(&dir) {
+            info.pins += 1;
+            info.last_access = Instant::now();
+        }
+    }
+
+    fn unpin(&mut self, dir: Ino) {
+        if let Some(info) = self.dirs.get_mut(&dir) {
+            info.pins = info.pins.saturating_sub(1);
+            info.last_access = Instant::now();
+        }
     }
 }
 
@@ -136,8 +212,10 @@ pub struct ContentStore<B> {
     revision: u64,
     cache_root: PathBuf,
     settings: Settings,
+    total: Usage,
     inner: Mutex<Inner>,
-    fetched: Condvar,
+    /// Signalled when directories leave the state Fetching or Evicting.
+    settled: Condvar,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -159,6 +237,7 @@ impl<B: SvnBackend> ContentStore<B> {
                 .with_context(|| format!("cannot clear cache {}", cache_root.display()))?;
         }
         fs::create_dir_all(cache_root.join(".tmp"))?;
+        let total = Usage::of(&tree, &tree.subtree_dirs(ROOT));
         Ok(ContentStore {
             backend,
             tree,
@@ -166,13 +245,43 @@ impl<B: SvnBackend> ContentStore<B> {
             revision,
             cache_root,
             settings,
+            total,
             inner: Mutex::new(Inner::default()),
-            fetched: Condvar::new(),
+            settled: Condvar::new(),
         })
     }
 
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    pub fn stats(&self) -> Stats {
+        let (cached, open_files, counters) = {
+            let inner = lock(&self.inner);
+            let cached: Vec<Ino> = inner
+                .dirs
+                .iter()
+                .filter(|(_, i)| i.state == DirState::Cached)
+                .map(|(d, _)| *d)
+                .collect();
+            (cached, inner.handles.len() as u64, inner.counters)
+        };
+        let cached = Usage::of(&self.tree, &cached);
+        Stats {
+            dirs_total: self.total.dirs,
+            files_total: self.total.files,
+            bytes_total: self.total.bytes,
+            dirs_cached: cached.dirs,
+            files_cached: cached.files,
+            bytes_cached: cached.bytes,
+            open_files,
+            hits: counters.hits,
+            misses: counters.misses,
+            exports: counters.exports,
+            bytes_fetched: counters.bytes_fetched,
+            dirs_evicted: counters.dirs_evicted,
+            bytes_evicted: counters.bytes_evicted,
+        }
     }
 
     pub fn cache_path(&self, ino: Ino) -> PathBuf {
@@ -193,19 +302,25 @@ impl<B: SvnBackend> ContentStore<B> {
         }
     }
 
-    /// Makes sure the files of directory `dir` are on disk, fetching them if needed.
-    pub fn ensure_cached(&self, dir: Ino) -> Result<()> {
+    /// Makes sure the files of directory `dir` are on disk, fetching them if needed, and
+    /// pins it against eviction. On success the caller must `unpin` it eventually.
+    fn pin_cached(&self, dir: Ino) -> Result<()> {
         let (plan, claimed) = {
             let mut inner = lock(&self.inner);
+            if inner.state(dir) == DirState::Cached {
+                inner.counters.hits += 1;
+            } else {
+                inner.counters.misses += 1;
+            }
             loop {
                 match inner.state(dir) {
                     DirState::Cached => {
-                        inner.set_state(dir, DirState::Cached, Instant::now());
+                        inner.pin(dir);
                         return Ok(());
                     }
-                    DirState::Fetching => {
+                    DirState::Fetching | DirState::Evicting => {
                         inner = self
-                            .fetched
+                            .settled
                             .wait(inner)
                             .unwrap_or_else(PoisonError::into_inner);
                     }
@@ -234,6 +349,11 @@ impl<B: SvnBackend> ContentStore<B> {
         };
 
         let result = self.fetch(plan, &claimed);
+        // A subtree export also transfers directories that are cached already.
+        let bytes = match plan {
+            Plan::DirFiles(d) => self.tree.dir_bytes(d),
+            Plan::Subtree(root) => Usage::of(&self.tree, &self.tree.subtree_dirs(root)).bytes,
+        };
 
         let mut inner = lock(&self.inner);
         let now = Instant::now();
@@ -245,8 +365,12 @@ impl<B: SvnBackend> ContentStore<B> {
         for d in &claimed {
             inner.set_state(*d, outcome, now);
         }
+        if result.is_ok() {
+            inner.counters.bytes_fetched += bytes;
+            inner.pin(dir);
+        }
         drop(inner);
-        self.fetched.notify_all();
+        self.settled.notify_all();
         result
     }
 
@@ -257,8 +381,8 @@ impl<B: SvnBackend> ContentStore<B> {
         };
         let tmp_id = {
             let mut inner = lock(&self.inner);
-            inner.next_tmp += 1;
-            inner.next_tmp
+            inner.counters.exports += 1;
+            inner.counters.exports
         };
         let tmp = self.cache_root.join(".tmp").join(tmp_id.to_string());
         let export_dir = tmp.join("export");
@@ -273,6 +397,9 @@ impl<B: SvnBackend> ContentStore<B> {
                         .strip_prefix(&root_path)
                         .unwrap_or(&rel)
                         .trim_start_matches('/');
+                    // Eviction removes empty parent directories; the lock keeps it from doing
+                    // so between creating the directory and filling it.
+                    let _inner = lock(&self.inner);
                     install_files(&export_dir.join(rel), &self.cache_path(*d))
                         .with_context(|| format!("cannot install files of /{}", self.tree.path(*d)))
                 })
@@ -285,18 +412,23 @@ impl<B: SvnBackend> ContentStore<B> {
     pub fn open(&self, ino: Ino) -> Result<u64> {
         let node = self.tree.get(ino).context("no such inode")?;
         let dir = node.parent;
-        self.ensure_cached(dir)?;
+        self.pin_cached(dir)?;
         let file = File::open(self.cache_path(ino))
-            .with_context(|| format!("cannot open cached /{}", self.tree.path(ino)))?;
+            .with_context(|| format!("cannot open cached /{}", self.tree.path(ino)));
         let mut inner = lock(&self.inner);
-        inner.next_handle += 1;
-        let fh = inner.next_handle;
-        inner.handles.insert(fh, file);
-        if let Some(info) = inner.dirs.get_mut(&dir) {
-            info.open_files += 1;
-            info.last_access = Instant::now();
+        match file {
+            Ok(file) => {
+                // The pin is kept until `release`.
+                inner.next_handle += 1;
+                let fh = inner.next_handle;
+                inner.handles.insert(fh, file);
+                Ok(fh)
+            }
+            Err(e) => {
+                inner.unpin(dir);
+                Err(e)
+            }
         }
-        Ok(fh)
     }
 
     pub fn read(&self, fh: u64, offset: u64, size: usize) -> io::Result<Vec<u8>> {
@@ -321,43 +453,53 @@ impl<B: SvnBackend> ContentStore<B> {
     pub fn release(&self, ino: Ino, fh: u64) {
         let mut inner = lock(&self.inner);
         if inner.handles.remove(&fh).is_some()
-            && let Some(info) = self
-                .tree
-                .get(ino)
-                .and_then(|n| inner.dirs.get_mut(&n.parent))
+            && let Some(node) = self.tree.get(ino)
         {
-            info.open_files = info.open_files.saturating_sub(1);
-            info.last_access = Instant::now();
+            inner.unpin(node.parent);
         }
     }
 
     pub fn read_link(&self, ino: Ino) -> Result<PathBuf> {
         let node = self.tree.get(ino).context("no such inode")?;
         debug_assert_eq!(node.kind, NodeKind::Symlink);
-        self.ensure_cached(node.parent)?;
-        fs::read_link(self.cache_path(ino)).context("cannot read cached symlink")
+        self.pin_cached(node.parent)?;
+        let target = fs::read_link(self.cache_path(ino)).context("cannot read cached symlink");
+        lock(&self.inner).unpin(node.parent);
+        target
     }
 
     /// Deletes the cached files of every directory that is idle since `idle_for` before
-    /// `now` and has no open files. Returns the number of directories evicted.
-    pub fn evict_idle(&self, now: Instant, idle_for: Duration) -> usize {
-        let mut inner = lock(&self.inner);
-        let idle: Vec<Ino> = inner
+    /// `now` and has no open files.
+    pub fn evict_idle(&self, now: Instant, idle_for: Duration) -> Evicted {
+        let idle: Vec<Ino> = lock(&self.inner)
             .dirs
-            .iter()
+            .iter_mut()
             .filter(|(_, i)| {
                 i.state == DirState::Cached
-                    && i.open_files == 0
+                    && i.pins == 0
                     && now.saturating_duration_since(i.last_access) >= idle_for
             })
-            .map(|(d, _)| *d)
+            .map(|(d, i)| {
+                i.state = DirState::Evicting;
+                *d
+            })
             .collect();
         for dir in &idle {
-            // Holding the lock keeps a concurrent fetch of this directory out.
+            let path = self.cache_path(*dir);
+            let bytes = self.tree.dir_bytes(*dir);
+            // Without the lock, so that a large eviction does not stall other accesses.
+            remove_files(&path);
+            let mut inner = lock(&self.inner);
+            // With the lock, so that no fetch is installing files below these directories.
+            remove_empty_dirs(&path, &self.cache_root);
             inner.dirs.remove(dir);
-            remove_dir_files(&self.cache_path(*dir), &self.cache_root);
+            inner.counters.dirs_evicted += 1;
+            inner.counters.bytes_evicted += bytes;
+            drop(inner);
+            self.settled.notify_all();
         }
-        idle.len()
+        let Usage { dirs, bytes, .. } = Usage::of(&self.tree, &idle);
+        Evicted { dirs, bytes }
     }
 }
 
@@ -379,8 +521,8 @@ fn install_files(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Removes the files of `dir`, then `dir` and its ancestors up to `stop` while they are empty.
-fn remove_dir_files(dir: &Path, stop: &Path) {
+/// Removes all non-directory entries of `dir`.
+fn remove_files(dir: &Path) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if entry.file_type().is_ok_and(|t| !t.is_dir()) {
@@ -388,6 +530,10 @@ fn remove_dir_files(dir: &Path, stop: &Path) {
             }
         }
     }
+}
+
+/// Removes `dir` and its ancestors up to `stop` while they are empty.
+fn remove_empty_dirs(dir: &Path, stop: &Path) {
     let mut cur = Some(dir);
     while let Some(d) = cur.filter(|d| *d != stop && d.starts_with(stop)) {
         if fs::remove_dir(d).is_err() {
@@ -415,7 +561,7 @@ impl Reaper {
                 rx.recv_timeout(interval),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
-                let n = store.evict_idle(Instant::now(), idle_for);
+                let n = store.evict_idle(Instant::now(), idle_for).dirs;
                 if n > 0 {
                     tracing::debug!("evicted {n} idle directories");
                 }

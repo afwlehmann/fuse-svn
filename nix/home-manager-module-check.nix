@@ -104,6 +104,13 @@ let
       custom.systemd.user.services."fuse-svn-docs"
     else
       custom.launchd.agents."fuse-svn-docs";
+
+  launcherOf =
+    service:
+    if pkgs.stdenv.hostPlatform.isLinux then
+      service.Service.ExecStart
+    else
+      lib.head service.config.ProgramArguments;
 in
 assert failedAssertions valid == [ ];
 assert failedAssertions custom == [ ];
@@ -120,6 +127,20 @@ assert
   || lib.hasSuffix "/bin/fuse-svn Mount (trunk)" (lib.head unit.config.ProgramArguments);
 assert lib.length (failedAssertions clashing) == 1;
 pkgs.runCommand "fuse-svn-home-manager-module-check" { } ''
+  # The launchers must use the `mount` subcommand. Checked at build time, as reading them during
+  # evaluation would be import-from-derivation.
+  for launcher in ${
+    lib.escapeShellArgs [
+      (launcherOf unit)
+      (launcherOf customUnit)
+    ]
+  }; do
+    if ! grep -Eq '^exec [^ ]+/bin/fuse-svn mount ' "$launcher"; then
+      echo "launcher does not run 'fuse-svn mount': $launcher" >&2
+      exit 1
+    fi
+  done
+
   # Interpolating the unit forces its evaluation.
   echo ${
     lib.escapeShellArg (
