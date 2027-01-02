@@ -131,6 +131,14 @@ impl Tree {
             .map(|i| children[i].1)
     }
 
+    /// The directory at `path`, the inverse of [`Tree::path`].
+    pub fn find_dir(&self, path: &str) -> Option<Ino> {
+        path.split('/')
+            .filter(|name| !name.is_empty())
+            .try_fold(ROOT, |dir, name| self.lookup(dir, name))
+            .filter(|ino| self.get(*ino).is_some_and(|n| n.kind == NodeKind::Dir))
+    }
+
     /// Path of `ino` relative to the mount root, `""` for the root itself.
     pub fn path(&self, ino: Ino) -> String {
         let mut parts = Vec::new();
@@ -231,6 +239,9 @@ pub mod tests {
         let a = t.lookup(lib, "a.c").unwrap();
         assert_eq!(t.path(a), "src/lib/a.c");
         assert_eq!(t.path(ROOT), "");
+        assert_eq!(t.find_dir(""), Some(ROOT));
+        assert_eq!(t.find_dir("src/lib"), Some(lib));
+        assert_eq!(t.find_dir("src/lib/a.c"), None);
         assert!(t.lookup(ROOT, "missing").is_none());
         assert!(t.get(t.lookup(ROOT, "run.sh").unwrap()).unwrap().executable);
     }

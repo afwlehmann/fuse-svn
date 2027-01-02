@@ -3,10 +3,13 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
-use fuse_svn::content::{Evicted, Stats};
+use fuse_svn::cache::{Location, MountCache};
+use fuse_svn::content::{Evicted, SavedDir, Stats};
 use fuse_svn::control::{MountInfo, MountStatus, Request, Response};
 use tempfile::TempDir;
 
@@ -48,14 +51,12 @@ fn stderr(out: &Output) -> String {
 #[test]
 fn no_mounts_are_reported_as_text() {
     let cli = Cli::new();
-    // FUSE_SVN_CACHE_DIR is set, which must not make plain `prune` ask for --stale.
-    for args in [
-        &["list"][..],
-        &["stats"],
-        &["prune"],
-        &["prune", "--idle", "5m"],
-    ] {
-        assert_eq!(cli.stdout(args), "no running mounts\n", "{args:?}");
+    for args in [["list"], ["stats"]] {
+        assert_eq!(cli.stdout(&args), "no running mounts\n", "{args:?}");
+    }
+    for args in [&["prune"][..], &["prune", "--idle", "5m"], &["erase"]] {
+        let nothing = "unused caches: freed 0 files, 0 B\n";
+        assert_eq!(cli.stdout(args), nothing, "{args:?}");
     }
 }
 
@@ -74,6 +75,7 @@ fn directory_outside_any_mount_is_an_error() {
     for args in [
         ["stats", existing],
         ["prune", existing],
+        ["erase", existing],
         ["stats", "/does/not/exist"],
     ] {
         let out = cli.run(&args);
@@ -91,9 +93,9 @@ fn directory_outside_any_mount_is_an_error() {
 fn conflicting_arguments_are_rejected() {
     let cli = Cli::new();
     for args in [
-        &["prune", "--stale", "/some/dir"][..],
-        &["prune", "--stale", "--idle", "1m"],
-        &["prune", "--cache-dir", "/some/dir"],
+        &["prune", "--cache-dir", "/some/dir", "/mnt"][..],
+        &["erase", "--cache-dir", "/some/dir", "/mnt"],
+        &["erase", "--idle", "1m"],
         &["https://example.org/svn", "/mnt"],
         &[],
     ] {
@@ -101,45 +103,51 @@ fn conflicting_arguments_are_rejected() {
     }
 }
 
-#[test]
-fn prune_stale_keeps_foreign_directories() {
-    let cli = Cli::new();
-    assert_eq!(
-        cli.stdout(&["prune", "--stale"]),
-        "removed 0 stale caches, 0 B\n"
-    );
-    let foreign = cli.dir.path().join("cache/foreign");
-    fs::create_dir_all(&foreign).unwrap();
-    cli.stdout(&["prune", "--stale"]);
-    assert!(foreign.is_dir());
+/// A cache whose mount has ended, last used `age` ago. Holds one file of 2 KiB.
+fn unused_cache(cache_dir: &Path, age: Duration) -> PathBuf {
+    let location = Location {
+        uuid: "abc-123".into(),
+        relative_url: "^/trunk".into(),
+        revision: 7,
+    };
+    let (cache, _) = MountCache::open(cache_dir, &location).unwrap();
+    let content = cache.content_dir();
+    fs::write(content.join("file"), [0; 2048]).unwrap();
+    let saved = SavedDir {
+        path: String::new(),
+        last_access: SystemTime::now() - age,
+    };
+    let evict_after = Duration::from_secs(600);
+    cache.keep(location, evict_after, vec![saved]).unwrap();
+    content
 }
 
 #[test]
-fn prune_stale_removes_leftovers_of_crashed_mounts() {
+fn prune_frees_expired_and_erase_all_unused_caches() {
     let cli = Cli::new();
-    let leftover = |cache_dir: &str| {
-        let cache_dir = cli.dir.path().join(cache_dir);
-        let cache = fuse_svn::cache::MountCache::create(&cache_dir).unwrap();
-        let root = cache_dir.join(cache.id());
-        drop(cache);
-        // A crashed mount leaves the same layout behind, with nobody holding the lock.
-        fs::create_dir_all(root.join("content")).unwrap();
-        fs::write(root.join("lock"), "").unwrap();
-        fs::write(root.join("content/file"), [0; 2048]).unwrap();
-        root
-    };
+    let cache_dir = cli.dir.path().join("cache");
+    let foreign = cache_dir.join("foreign");
+    fs::create_dir_all(&foreign).unwrap();
+    let nothing = "unused caches: freed 0 files, 0 B\n";
+    let one = "unused caches: freed 1 file, 2.0 KiB\n";
 
-    let from_env = leftover("cache");
-    let from_option = leftover("other");
-    let removed = "removed 1 stale cache, 2.0 KiB\n";
-    assert_eq!(cli.stdout(&["prune", "--stale"]), removed);
-    assert!(!from_env.exists());
-    assert!(from_option.exists());
+    let cache = unused_cache(&cache_dir, Duration::from_secs(300));
+    assert_eq!(cli.stdout(&["prune"]), nothing);
+    assert_eq!(cli.stdout(&["prune", "--idle", "10m"]), nothing);
+    assert!(cache.exists());
+    assert_eq!(cli.stdout(&["prune", "--idle", "1m"]), one);
+    assert!(!cache.exists());
 
+    unused_cache(&cache_dir, Duration::from_secs(900));
+    assert_eq!(cli.stdout(&["prune"]), one);
+
+    unused_cache(&cache_dir, Duration::ZERO);
     let other = cli.dir.path().join("other");
-    let args = ["prune", "--stale", "--cache-dir", other.to_str().unwrap()];
-    assert_eq!(cli.stdout(&args), removed);
-    assert!(!from_option.exists());
+    unused_cache(&other, Duration::ZERO);
+    assert_eq!(cli.stdout(&["erase"]), one);
+    let args = ["erase", "--cache-dir", other.to_str().unwrap()];
+    assert_eq!(cli.stdout(&args), one);
+    assert!(foreign.is_dir());
 }
 
 #[test]
@@ -186,13 +194,23 @@ fn fake_mount(cli: &Cli, id: &str, pruned: Response) {
 fn failed_prune_does_not_stop_the_others() {
     let cli = Cli::new();
     fake_mount(&cli, "a", Response::Error("broken".to_owned()));
-    fake_mount(&cli, "b", Response::Pruned(Evicted { dirs: 2, bytes: 1 }));
+    fake_mount(
+        &cli,
+        "b",
+        Response::Pruned(Evicted {
+            dirs: 1,
+            files: 2,
+            bytes: 1,
+            dirs_in_use: 1,
+        }),
+    );
 
     let out = cli.run(&["prune"]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "/mnt/b: freed 2 directories, 1 B\n"
+        "/mnt/b: freed 2 files, 1 B (kept 1 directory with open files)\n\
+         unused caches: freed 0 files, 0 B\n"
     );
     assert!(stderr(&out).contains("/mnt/a"), "{}", stderr(&out));
 

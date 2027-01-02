@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Result, bail};
-use fuse_svn::cache::{MountCache, StaleCaches, prune_stale};
+use fuse_svn::cache::{Location, MountCache, Removed, prune_unused};
 use fuse_svn::content::{ContentStore, Evicted, Settings};
 use fuse_svn::control::{ControlServer, MountInfo, Response, discover};
 use fuse_svn::svn::{EntryKind, ExportDepth, ListEntry, RepoInfo, SpecialPaths, SvnBackend};
 use fuse_svn::tree::{ROOT, Tree};
 use tempfile::TempDir;
 
+const HOUR: Duration = Duration::from_secs(3600);
 const URL: &str = "fake://repo";
 const FILES: [(&str, &str); 2] = [("a.txt", "hello"), ("sub/b.txt", "hi")];
 
@@ -66,6 +67,12 @@ impl Mount {
         let handle = self.store.open(file).unwrap();
         self.store.release(file, handle);
     }
+
+    fn unmount(self) {
+        drop(self.server);
+        let dirs = self.store.saved_dirs();
+        self.cache.keep(location(), HOUR, dirs).unwrap();
+    }
 }
 
 /// Short, because of the limited socket path length.
@@ -80,6 +87,14 @@ fn runtime_dir(tmp: &TempDir) -> PathBuf {
     tmp.path().join("run")
 }
 
+fn location() -> Location {
+    Location {
+        uuid: "abc-123".into(),
+        relative_url: "^/".into(),
+        revision: 7,
+    }
+}
+
 fn mount(tmp: &TempDir, mountpoint: &str) -> Mount {
     let entry = |path: &str, kind, size| ListEntry {
         path: path.into(),
@@ -91,7 +106,7 @@ fn mount(tmp: &TempDir, mountpoint: &str) -> Mount {
         .chain(FILES.map(|(path, content)| entry(path, EntryKind::File, content.len() as u64)))
         .collect();
     let tree = Tree::build(&entries, &SpecialPaths::default(), UNIX_EPOCH);
-    let cache = MountCache::create(&tmp.path().join("cache")).unwrap();
+    let (cache, saved_dirs) = MountCache::open(&tmp.path().join("cache"), &location()).unwrap();
     let store = ContentStore::new(
         FakeSvn,
         Arc::new(tree),
@@ -101,6 +116,7 @@ fn mount(tmp: &TempDir, mountpoint: &str) -> Mount {
         Settings::default(),
     );
     let store = Arc::new(store.unwrap());
+    store.restore(&saved_dirs);
     let info = MountInfo {
         id: cache.id().into(),
         pid: std::process::id(),
@@ -156,11 +172,19 @@ fn prunes_idle_content() {
     let file = m.cache.content_dir().join("a.txt");
 
     let running = discover(&runtime_dir(&tmp)).unwrap().remove(0);
-    let kept = running.prune(Duration::from_secs(3600)).unwrap();
+    let kept = running.prune(None).unwrap();
     assert_eq!(kept, Evicted::default());
     assert!(file.exists());
-    let evicted = running.prune(Duration::ZERO).unwrap();
-    assert_eq!(evicted, Evicted { dirs: 1, bytes: 5 });
+    let evicted = running.prune(Some(Duration::ZERO)).unwrap();
+    assert_eq!(
+        evicted,
+        Evicted {
+            dirs: 1,
+            files: 1,
+            bytes: 5,
+            dirs_in_use: 0
+        }
+    );
     assert!(!file.exists());
 }
 
@@ -234,7 +258,7 @@ fn too_long_socket_path_is_explained() {
 }
 
 #[test]
-fn live_cache_survives_pruning_and_disappears_with_its_mount() {
+fn live_cache_survives_pruning_and_is_reused_by_the_next_mount() {
     let tmp = tempdir();
     let cache_dir = tmp.path().join("cache");
     let m = mount(&tmp, "/mnt/a");
@@ -244,16 +268,30 @@ fn live_cache_survives_pruning_and_disappears_with_its_mount() {
     fs::write(crashed.join("content/file"), "123").unwrap();
     fs::write(crashed.join("lock"), "").unwrap();
 
-    let pruned = prune_stale(&cache_dir).unwrap();
+    let pruned = prune_unused(&cache_dir, Some(Duration::ZERO)).unwrap();
     assert_eq!(
         pruned,
-        StaleCaches {
+        Removed {
             caches: 1,
+            files: 1,
             bytes: 3
         }
     );
     assert!(!crashed.exists());
     assert!(m.cache.content_dir().join("a.txt").exists());
-    drop(m);
+    m.unmount();
+
+    let remounted = mount(&tmp, "/mnt/b");
+    remounted.fill_cache();
+    let stats = remounted.store.stats();
+    assert_eq!((stats.hits, stats.misses, stats.exports), (1, 0, 0));
+    remounted.unmount();
+    assert_eq!(prune_unused(&cache_dir, None).unwrap(), Removed::default());
+    assert_eq!(
+        prune_unused(&cache_dir, Some(Duration::ZERO))
+            .unwrap()
+            .files,
+        1
+    );
     assert_eq!(fs::read_dir(&cache_dir).unwrap().count(), 0);
 }

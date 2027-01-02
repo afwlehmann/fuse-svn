@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,8 @@ pub struct Settings {
     pub batch_window: Duration,
     /// Upper bound for the content size of an escalated subtree fetch.
     pub max_batch_bytes: u64,
+    /// Idle time after which the content of a directory expires; zero means never.
+    pub evict_after: Duration,
 }
 
 impl Default for Settings {
@@ -35,6 +37,7 @@ impl Default for Settings {
         Settings {
             batch_window: Duration::from_secs(2),
             max_batch_bytes: 256 * 1024 * 1024,
+            evict_after: Duration::from_secs(600),
         }
     }
 }
@@ -66,7 +69,18 @@ pub struct Stats {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evicted {
     pub dirs: u64,
+    pub files: u64,
     pub bytes: u64,
+    /// Cached directories that were kept because of open files.
+    pub dirs_in_use: u64,
+}
+
+/// A cached directory, as remembered from one mount to the next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDir {
+    /// Relative to the mount root, which itself is `""`.
+    pub path: String,
+    pub last_access: SystemTime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +237,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl<B: SvnBackend> ContentStore<B> {
-    /// `cache_root` is wiped, so it must be dedicated to this mount.
+    /// `cache_root` must be dedicated to this mount. Content that it holds already is only used
+    /// after [`ContentStore::restore`].
     pub fn new(
         backend: B,
         tree: Arc<Tree>,
@@ -232,11 +247,11 @@ impl<B: SvnBackend> ContentStore<B> {
         cache_root: PathBuf,
         settings: Settings,
     ) -> Result<Self> {
-        if cache_root.exists() {
-            fs::remove_dir_all(&cache_root)
-                .with_context(|| format!("cannot clear cache {}", cache_root.display()))?;
+        let tmp = cache_root.join(".tmp");
+        if tmp.exists() {
+            fs::remove_dir_all(&tmp).with_context(|| format!("cannot clear {}", tmp.display()))?;
         }
-        fs::create_dir_all(cache_root.join(".tmp"))?;
+        fs::create_dir_all(&tmp)?;
         let total = Usage::of(&tree, &tree.subtree_dirs(ROOT));
         Ok(ContentStore {
             backend,
@@ -253,6 +268,57 @@ impl<B: SvnBackend> ContentStore<B> {
 
     pub fn tree(&self) -> &Tree {
         &self.tree
+    }
+
+    /// Takes over the content that an earlier mount of the same revision has left behind, as far as
+    /// it is complete and has not expired. The rest is deleted.
+    pub fn restore(&self, saved: &[SavedDir]) {
+        let (now, wall_now) = (Instant::now(), SystemTime::now());
+        let evict_after = self.settings.evict_after;
+        let mut inner = lock(&self.inner);
+        for SavedDir { path, last_access } in saved {
+            let Some(dir) = self.tree.find_dir(path) else {
+                continue;
+            };
+            let idle = wall_now.duration_since(*last_access).unwrap_or_default();
+            let is_expired = !evict_after.is_zero() && idle >= evict_after;
+            if is_expired || !self.is_complete(dir) {
+                let path = self.cache_path(dir);
+                remove_files(&path);
+                remove_empty_dirs(&path, &self.cache_root);
+            } else {
+                // `Instant` may be unable to represent times before the last boot.
+                let last_access = now.checked_sub(idle).unwrap_or(now);
+                inner.set_state(dir, DirState::Cached, last_access);
+            }
+        }
+    }
+
+    /// Whether all files of `dir` are in the cache, judging by their type and size.
+    fn is_complete(&self, dir: Ino) -> bool {
+        self.tree.files_in(dir).into_iter().all(|file| {
+            let Ok(found) = fs::symlink_metadata(self.cache_path(file)) else {
+                return false;
+            };
+            self.tree.get(file).is_some_and(|node| match node.kind {
+                NodeKind::Symlink => found.is_symlink(),
+                _ => found.is_file() && found.len() == node.size,
+            })
+        })
+    }
+
+    /// The cached directories, for [`ContentStore::restore`] in a later mount.
+    pub fn saved_dirs(&self) -> Vec<SavedDir> {
+        let (now, wall_now) = (Instant::now(), SystemTime::now());
+        lock(&self.inner)
+            .dirs
+            .iter()
+            .filter(|(_, i)| i.state == DirState::Cached)
+            .map(|(dir, i)| SavedDir {
+                path: self.tree.path(*dir),
+                last_access: wall_now - now.saturating_duration_since(i.last_access),
+            })
+            .collect()
     }
 
     pub fn stats(&self) -> Stats {
@@ -468,10 +534,25 @@ impl<B: SvnBackend> ContentStore<B> {
         target
     }
 
+    /// Frees content that is idle for `idle_for`, by default for the configured idle time.
+    pub fn prune(&self, idle_for: Option<Duration>) -> Evicted {
+        let evict_after = self.settings.evict_after;
+        match idle_for.or((!evict_after.is_zero()).then_some(evict_after)) {
+            Some(idle_for) => self.evict_idle(Instant::now(), idle_for),
+            None => Evicted::default(),
+        }
+    }
+
     /// Deletes the cached files of every directory that is idle since `idle_for` before
     /// `now` and has no open files.
     pub fn evict_idle(&self, now: Instant, idle_for: Duration) -> Evicted {
-        let idle: Vec<Ino> = lock(&self.inner)
+        let mut inner = lock(&self.inner);
+        let dirs_in_use = inner
+            .dirs
+            .values()
+            .filter(|i| i.state == DirState::Cached && i.pins > 0)
+            .count() as u64;
+        let idle: Vec<Ino> = inner
             .dirs
             .iter_mut()
             .filter(|(_, i)| {
@@ -484,6 +565,7 @@ impl<B: SvnBackend> ContentStore<B> {
                 *d
             })
             .collect();
+        drop(inner);
         for dir in &idle {
             let path = self.cache_path(*dir);
             let bytes = self.tree.dir_bytes(*dir);
@@ -498,8 +580,13 @@ impl<B: SvnBackend> ContentStore<B> {
             drop(inner);
             self.settled.notify_all();
         }
-        let Usage { dirs, bytes, .. } = Usage::of(&self.tree, &idle);
-        Evicted { dirs, bytes }
+        let Usage { dirs, files, bytes } = Usage::of(&self.tree, &idle);
+        Evicted {
+            dirs,
+            files,
+            bytes,
+            dirs_in_use,
+        }
     }
 }
 
@@ -590,8 +677,8 @@ mod tests {
 
     fn settings() -> Settings {
         Settings {
-            batch_window: Duration::from_secs(2),
             max_batch_bytes: 1000,
+            ..Settings::default()
         }
     }
 

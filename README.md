@@ -20,13 +20,14 @@ Unmount with Ctrl-C, `fusermount3 -u` (Linux) or `umount` (macOS).
 ```
 fuse-svn list                         # running mounts
 fuse-svn stats [DIR]                  # cache usage, hit rate, fetched bytes
-fuse-svn prune [DIR] [--idle 5m]      # free cached content, e.g. only if idle for 5 minutes
-fuse-svn prune --stale                # delete caches left behind by crashed mounts
+fuse-svn prune [DIR] [--idle 5m]      # free idle content (default: idle for --evict-after)
+fuse-svn erase [DIR]                  # free all cached content
 ```
 
-`DIR` is any path inside a mount; without it, all mounts are covered. `list` and `stats` accept
-`--json`. Pruning is safe at any time: directories with open files are kept, and everything else is
-fetched again when next read.
+`DIR` is any path inside a mount. Without it, all mounts are covered, and `prune` and `erase` also
+free caches left behind by earlier mounts. Both report the number of files and bytes freed. They are
+safe at any time: directories with open files are kept, and everything else is fetched again when
+next read. `list` and `stats` accept `--json`.
 
 ## Architecture
 
@@ -41,8 +42,10 @@ fetched again when next read.
   been idle for `--evict-after`. A directory with open files is never idle, however long they stay
   open; the time starts when the last one is closed. The tree stays browsable and the next read
   fetches again.
-- **Private caches**: each mount has its own cache directory, deleted on unmount. `mount` also
-  cleans up after crashed mounts when it starts.
+- **Reuse**: the cache stays on disk after unmounting. The next mount of the same location and
+  revision takes it over, without what has been idle for too long. Every mount also deletes other
+  unused caches once they have been idle for the `--evict-after` of their mount. Until then, or
+  until `prune` or `erase`, they occupy disk space. Caches of crashed mounts are never reused.
 
 ## Platforms
 
