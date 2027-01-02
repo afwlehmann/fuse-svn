@@ -38,15 +38,19 @@ Listing, stat and traversal therefore cost no content transfer.
 .PP
 The first read of a file fetches all files of its directory with one
 .BR "svn export" .
-If the next fetch happens in a sibling or child directory within
-.BR \-\-batch\-window ,
-the access pattern is taken to be a recursive scan
+Fetches that follow each other within
+.B \-\-batch\-window
+are taken to be a recursive scan
 .RB ( "grep \-r" ,
 .BR "cp \-r" ,
-.BR rsync )
-and the whole neighbourhood is fetched with a single export instead of one
-per directory, as long as it stays below
-.BR \-\-max\-batch\-bytes .
+.BR rsync ),
+in whatever order it reads the directories.
+With each of them, the next export may cover a larger subtree around the
+requested directory, up to
+.BR \-\-max\-batch\-bytes ,
+so that even large trees need only a few exports.
+Steps that are typical of a recursive scan let it grow faster than others;
+a few unrelated reads therefore fetch little more than their own directories.
 Concurrent readers of one directory share a single fetch.
 .PP
 Fetched content is stored once, in the cache directory; the mount holds no
@@ -134,13 +138,20 @@ Default:
 .BR 10m .
 .TP
 .BI \-\-batch\-window " DURATION"
-Directory fetches closer together than this count as one recursive scan.
+A fetch that starts within this time after the previous one has ended, or after
+a file that the previous one fetched was last opened or closed, continues the
+same recursive scan.
+.B 0s
+fetches every directory on its own.
 Default:
 .BR 2s .
 .TP
 .BI \-\-max\-batch\-bytes " N"
-Largest subtree, in bytes of content not yet cached, that is fetched in one
-go when a recursive scan is detected.
+Largest subtree, in bytes of content, that is fetched in one go for a
+recursive scan.
+Content that is cached already counts as well, because the export transfers it
+again.
+If a subtree is larger, smaller ones inside it are fetched.
 Default: 268435456 (256 MiB).
 .TP
 .BI \-\-cache\-dir " DIR"
@@ -337,6 +348,9 @@ sizes stay exact.
 A file larger than
 .B \-\-max\-batch\-bytes
 is still fetched together with the other files of its directory.
+One export covers one subtree: if a directory has many subdirectories and is
+larger than this limit, a recursive scan needs at least one export for each of
+them.
 .SH EXIT STATUS
 .B 0
 on success, for

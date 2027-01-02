@@ -51,12 +51,12 @@ let
         batchWindow = lib.mkOption {
           type = duration;
           default = "2s";
-          description = "Directory fetches closer together than this count as one recursive scan.";
+          description = "A fetch this soon after the previous one, or after the last use of what that one fetched, continues the same recursive scan. `0s` fetches every directory on its own.";
         };
         maxBatchBytes = lib.mkOption {
           type = lib.types.ints.positive;
           default = 268435456;
-          description = "Largest subtree, in bytes, fetched in one go for a recursive scan.";
+          description = "Largest subtree, in bytes including its cached part, fetched in one go for a recursive scan.";
         };
         cacheDir = lib.mkOption {
           type = lib.types.nullOr absolutePath;

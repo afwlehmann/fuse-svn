@@ -119,7 +119,7 @@ Makefile  README  docs  src  tests
               </tr>
               <tr>
                 <th scope="row"><code class="keep">grep -r</code>, <code class="keep">cp -r</code>, <code>rsync</code></th>
-                <td><strong>Batched exports.</strong> Reads that move quickly through neighbouring directories are fetched as one subtree instead of one directory at a time.</td>
+                <td><strong>Batched exports.</strong> Reads that move quickly through many directories, in any order, are fetched as ever larger subtrees instead of one directory at a time.</td>
               </tr>
               <tr>
                 <th scope="row">Leave a directory idle</th>
@@ -147,7 +147,7 @@ Makefile  README  docs  src  tests
             <dt>Shared Fetches</dt>
             <dd>When several programs read from the same directory at once, one of them triggers the export and the others wait for it.</dd>
             <dt>Bounded Batches</dt>
-            <dd>A recursive read is fetched as one subtree only while the missing content stays below a limit, 256 MiB by default.</dd>
+            <dd>A subtree is fetched in one go only up to a size limit, 256 MiB by default. Beyond that, smaller subtrees inside it are fetched.</dd>
             <dt>Safe Eviction</dt>
             <dd>Directories with open files are never freed, even if a file stays open for days. The idle time starts when the last one is closed.</dd>
             <dt>Quick Remounts</dt>
@@ -182,9 +182,9 @@ Makefile  README  docs  src  tests
             <dt><code>--evict-after &lt;DURATION&gt;</code></dt>
             <dd>Free directories idle for this long, for example <code>90s</code> or <code>2h</code>. Default: <code>10m</code>; <code>0s</code> turns eviction off.</dd>
             <dt><code>--batch-window &lt;DURATION&gt;</code></dt>
-            <dd>Fetches closer together than this count as one recursive read. Default: <code>2s</code>.</dd>
+            <dd>A fetch this soon after the previous one, or after the last use of what that one fetched, continues the same recursive read. Default: <code>2s</code>; <code>0s</code> fetches every directory on its own.</dd>
             <dt><code>--max-batch-bytes &lt;N&gt;</code></dt>
-            <dd>Largest subtree fetched in one go. Default: 256 MiB.</dd>
+            <dd>Largest subtree fetched in one go, including the part that is cached already. Default: 256 MiB.</dd>
             <dt><code>--cache-dir &lt;DIR&gt;</code></dt>
             <dd>Where content is cached. Default: <code>~/.cache/fuse-svn</code>, or below <code>$XDG_CACHE_HOME</code> if set.</dd>
             <dt><code>--username &lt;NAME&gt;</code></dt>
@@ -263,6 +263,7 @@ nix develop -c cargo build --release
             <li>Files with an <code>svn:eol-style</code> other than LF can differ in size from the repository.</li>
             <li>Keywords such as <code>$Id$</code> are not expanded, so that sizes stay exact.</li>
             <li>A file larger than the batch limit is still fetched together with the other files in its directory.</li>
+            <li>If a directory has many subdirectories and is larger than the batch limit, a recursive read needs at least one export for each of them.</li>
           </ul>
         </div>
       </section>

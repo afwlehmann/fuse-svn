@@ -37,9 +37,10 @@ next read. `list` and `stats` accept `--json`.
 
 - **Pinned revision**: HEAD is resolved once and everything reads `URL@REV`, so cached content
   never needs invalidation.
-- **Batching**: the first read in a directory runs one `svn export` for all its files. Fetches in
-  neighbouring directories within `--batch-window` (`grep -r`, `cp -r`) escalate to one export
-  of the whole subtree. Concurrent readers share a fetch.
+- **Batching**: the first read in a directory runs one `svn export` for all its files. Fetches
+  that follow each other within `--batch-window` (`grep -r`, `cp -r`) escalate step by step to
+  exports of ever larger subtrees, whatever the order in which the directories are read. A few
+  unrelated reads stay small. Concurrent readers share a fetch.
 - **Eviction**: content is stored once, in the cache directory, and deleted once its directory has
   been idle for `--evict-after`. A directory with open files is never idle, however long they stay
   open; the time starts when the last one is closed. The tree stays browsable and the next read
@@ -86,6 +87,8 @@ executable's file name. The module therefore installs the launcher as `displayNa
 - Read-only; `svn:externals` are not followed.
 - Files with a non-LF `svn:eol-style` can differ in size from the repository.
 - A file larger than `--max-batch-bytes` is still fetched with its directory siblings.
+- One export covers one subtree. If a directory has many subdirectories and is larger than
+  `--max-batch-bytes`, a recursive read needs at least one export for each of them.
 
 ## Development
 
