@@ -15,7 +15,8 @@ fuse-svn mount --evict-after 5m https://svn.example.com/repo/trunk /mnt/trunk
 
 Main options: `-r/--revision` (default HEAD), `--evict-after` (default `10m`, `0s` disables),
 `--cache-dir`, `--username`, `--password-from-stdin`. See `man fuse-svn` for all of them.
-Unmount with `fuse-svn unmount`, Ctrl-C, `fusermount3 -u` (Linux) or `umount` (macOS).
+Unmount with `fuse-svn unmount`, Ctrl-C or `fusermount3 -u` (Linux). On macOS, avoid `umount`: it
+occasionally hangs for five minutes.
 
 ## Managing Running Mounts
 
@@ -102,7 +103,6 @@ executable's file name. The module therefore installs the launcher as `displayNa
 - A file larger than `--max-batch-bytes` is still fetched with its directory siblings.
 - One export covers one subtree. If a directory has many subdirectories and is larger than
   `--max-batch-bytes`, a recursive read needs at least one export for each of them.
-- While a read waits for a fetch, other accesses to the same mount wait, too.
 
 ## Development
 
@@ -113,8 +113,12 @@ so local runs match CI.
 ```
 nix develop -c cargo build
 nix develop -c cargo test      # unit tests and integration tests (local svnadmin repo)
+nix develop -c cargo test --test mount -- --ignored   # tests with real mounts
 nix develop -c cargo clippy --all-targets
 nix develop -c git commit      # hooks: formatting, secret scan, Conventional Commits
 ```
+
+The tests with real mounts are ignored by default, because mounting needs privileges: `/dev/fuse` and
+`fusermount3` on Linux, or macOS 27+. CI runs them on Linux.
 
 `nix develop` alone opens an interactive shell.

@@ -93,7 +93,8 @@
               pkgs.rust-analyzer
               pkgs.subversion
             ]
-            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.fuse3 ]
+            # Without getBin, mkShell would pick the dev output, which lacks fusermount3.
+            ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ (pkgs.lib.getBin pkgs.fuse3) ]
             ++ enabledPackages;
           };
         }

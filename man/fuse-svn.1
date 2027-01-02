@@ -389,9 +389,16 @@ Unmount with Ctrl\-C in the foreground process, or:
 .nf
 fuse\-svn unmount /mnt/trunk
 fusermount3 \-u /mnt/trunk    # Linux
-umount /mnt/trunk            # macOS
+umount /mnt/trunk            # macOS, may hang
 .fi
 .RE
+.PP
+On macOS,
+.B umount
+occasionally hangs for five minutes, because the mount may end before macOS has
+finished unmounting.
+.B "fuse\-svn unmount"
+and Ctrl\-C are not affected.
 .PP
 Show the statistics of one mount, then free everything that was idle for a
 minute:
@@ -433,7 +440,8 @@ is still fetched together with the other files of its directory.
 One export covers one subtree: if a directory has many subdirectories and is
 larger than this limit, a recursive scan needs at least one export for each of
 them.
-While a read waits for a fetch, other accesses to the same mount wait, too.
+While 16 reads wait for fetches at the same time, other accesses to the same
+mount wait, too.
 .SH EXIT STATUS
 .B 0
 on success, for

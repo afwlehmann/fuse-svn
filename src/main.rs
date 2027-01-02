@@ -18,6 +18,10 @@ use fuse_svn::fs;
 use fuse_svn::svn::{Credentials, SvnBackend, SvnCli};
 use fuse_svn::tree::Tree;
 
+/// How many requests are handled at once. Most are quick, but those that wait for a fetch occupy
+/// a thread for as long as it takes.
+const SESSION_THREADS: usize = 16;
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -132,6 +136,7 @@ fn mount(args: MountArgs) -> Result<()> {
     }
 
     let mut config = Config::default();
+    config.n_threads = Some(SESSION_THREADS);
     config.mount_options = vec![
         MountOption::RO,
         MountOption::FSName("fuse-svn".to_owned()),
@@ -222,7 +227,7 @@ fn select_mounts(dir: Option<&Path>) -> Result<Vec<RunningMount>> {
 /// The running mount containing `path`, and the rest of `path` relative to its mount point.
 ///
 /// Resolving a path inside a mount, or a mount point, counts as an access there, which would keep
-/// directories from being idle, and hangs while the mount is fetching. So links are resolved one
+/// directories from being idle, and may hang while the mount is fetching. So links are resolved one
 /// by one and only up to the mount point, unless the rest of the path contains `..`.
 fn locate(path: &Path) -> Result<(RunningMount, PathBuf)> {
     let mounts = control::discover(&control::runtime_dir()?)?;

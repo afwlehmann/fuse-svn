@@ -5,6 +5,7 @@ Read-only, lean FUSE filesystem for Subversion, in Rust. See `README.md` for beh
 ## Commands (always inside the dev shell)
 
 - `nix develop -c cargo test` — unit + integration tests (integration needs `svn`/`svnadmin`, provided by the shell)
+- `nix develop -c cargo test --test mount -- --ignored` — runs the binary with real mounts. Ignored by default because mounting needs privileges (Linux: `/dev/fuse` and `fusermount3`, macOS: 27+); once requested, a failing mount is a failing test. Run it after changes to mounting, unmounting or the FUSE adapter.
 - `nix develop -c cargo clippy --all-targets` and `nix develop -c cargo fmt`
 - `nix flake check --no-build` — verify the flake; ask before the full `nix flake check`
 - Pre-commit hooks come from git-hooks.nix (nixfmt, rustfmt, ripsecrets, convco); commits use Conventional Commits.
@@ -41,12 +42,14 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 - The mounted revision is pinned; cached content is never invalidated, only evicted.
 - A directory is `Uncached → Fetching → Cached → Evicting → Uncached`; only the claiming thread fetches or evicts, others wait on the condvar. The store's lock is never held while `svn` runs or while cached files are deleted.
 - However a mount ends (signal, `umount`, `fusermount3 -u`), the process exits and removes its socket and saves the state of its cache: `Filesystem::destroy` wakes `main`.
+- On macOS, an external `umount` occasionally hangs until the dead timeout of five minutes: fuser 0.23 polls the mount table and stops its NFS server as soon as the mount is gone from it, even if the kernel has yet to end its session. `fuse-svn unmount` and signals are not affected. Check this again when updating fuser. Don't shorten `deadtimeout` instead: macOS would then drop mounts during slow fetches.
 - A recursive read takes few exports in any order of traversal, but at least one per directory too large to be grouped: each fetch of a `Scan` adds evidence, which multiplies how many uncached directories `plan()` may cover. Outside the common ancestor of the requests it covers at most as many as were fetched before. Don't make escalation depend on recognising a particular order.
 - `max_batch_bytes` limits all that an escalated export transfers, including what is cached already. The batch window starts when a fetch ends and again whenever its content is used.
 - Once `main` is told to stop, it calls `ContentStore::cancel` before dropping the session: running `svn` processes are killed and later ones refused, since both the session and the control server wait for requests in progress.
 - `fetch` uses the same state machine and pins what it covers until it is done. The mount sends `Working` lines meanwhile: the client gives up only on silence or a closed connection, the mount (between exports) only if its client is gone.
 - `unmount` is refused while files are open, because fuser would cut them off (forced unmount on macOS; lazy on Linux, but the process exits). It is answered by `main` after the cache is saved, so the answer means that the cleanup is complete.
-- The CLI never accesses a path inside a mount or the mount point itself if it can avoid it (`locate`): the single session thread may be blocked by a fetch.
+- The CLI never accesses a path inside a mount or the mount point itself if it can avoid it (`locate`): fetches may block all session threads.
+- Requests are handled concurrently by several session threads, so a slow fetch only holds up the reads that need it. Filesystem methods must not assume any order.
 - All repository access goes through `SvnBackend`; tests count `export` calls via a wrapper.
 - Eviction and `prune` never touch directories with open file handles, no matter how long they stay open. Idle time starts when the last handle is closed.
 - A running mount holds the lock of its cache directory, which no other mount uses meanwhile. When it ends, the cache stays, described by `state.json` (location, idle time, last access per directory).
@@ -68,7 +71,7 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 
 ## CI (`.github/workflows/`)
 
-- `ci.yml`: matrix linux (`docker run` of the `nixos/nix` image pinned by digest, executing `ci/run.sh`) + macos (Nix installed at job start, same script). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, `nix build`. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
+- `ci.yml`: matrix linux (`docker run` of the `nixos/nix` image pinned by digest, executing `ci/run.sh`) + macos (Nix installed at job start, same script). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, tests with real mounts, `nix build`. For the mounts, the Linux container gets `/dev/fuse`, `CAP_SYS_ADMIN` and no AppArmor profile, but not `--privileged`; macOS runners older than 27 skip them with a warning annotation. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
 - `release.yml`: described above; reuses `ci.yml` via `workflow_call`.
 - `pages.yml`: deploys `site/` to https://afwlehmann.github.io/fuse-svn/ when it changes on `main`.
 

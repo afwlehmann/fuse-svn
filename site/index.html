@@ -243,7 +243,7 @@ nix develop -c cargo build --release
           </div>
 
           <h3>Unmount</h3>
-          <p>Run <code>fuse-svn unmount ~/trunk</code>, or press Ctrl-C in the terminal that runs the mount, which also cuts off files that are still open. <code>fusermount3 -u ~/trunk</code> on Linux and <code>umount ~/trunk</code> on macOS work, too. On macOS, launchd immediately restarts a mount managed by Home Manager.</p>
+          <p>Run <code>fuse-svn unmount ~/trunk</code>, or press Ctrl-C in the terminal that runs the mount, which also cuts off files that are still open. On Linux, <code>fusermount3 -u ~/trunk</code> works, too. On macOS, avoid <code>umount</code>, which occasionally hangs for five minutes. There, launchd immediately restarts a mount managed by Home Manager.</p>
         </div>
       </section>
 
@@ -269,7 +269,6 @@ nix develop -c cargo build --release
             <li>Keywords such as <code>$Id$</code> are not expanded, so that sizes stay exact.</li>
             <li>A file larger than the batch limit is still fetched together with the other files in its directory.</li>
             <li>If a directory has many subdirectories and is larger than the batch limit, a recursive read needs at least one export for each of them.</li>
-            <li>While a read waits for a fetch, other accesses to the same mount wait, too.</li>
           </ul>
         </div>
       </section>
