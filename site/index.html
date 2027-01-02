@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>fuse-svn: Mount Subversion, Fetch Only What You Read</title>
+  <meta name="description" content="A lean, read-only FUSE filesystem for Subversion. Browse a whole revision without a checkout; file content is fetched on first read and freed when idle.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f4f7f6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c1412" media="(prefers-color-scheme: dark)">
+  <!-- Open Graph and canonical URLs have to be absolute. -->
+  <link rel="canonical" href="https://afwlehmann.github.io/fuse-svn/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="fuse-svn">
+  <meta property="og:title" content="Mount Subversion. Fetch Only What You Read.">
+  <meta property="og:description" content="A lean, read-only FUSE filesystem for Subversion on Linux and macOS.">
+  <meta property="og:url" content="https://afwlehmann.github.io/fuse-svn/">
+  <meta property="og:image" content="https://afwlehmann.github.io/fuse-svn/architecture.png">
+  <meta property="og:image:width" content="1760">
+  <meta property="og:image:height" content="1250">
+  <meta property="og:image:alt" content="Architecture diagram of fuse-svn">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="copy.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to Content</a>
+
+  <div class="page">
+    <header class="masthead">
+      <a class="brand" href="./"><img src="favicon.svg" alt="" width="24" height="24">fuse-svn</a>
+      <nav aria-label="Main">
+        <ul>
+          <li><a href="#behaviour">Behaviour</a></li>
+          <li><a href="#how-it-works">How It Works</a></li>
+          <li><a href="#commands">Commands</a></li>
+          <li><a href="#installation">Installation</a></li>
+          <li><a href="https://github.com/afwlehmann/fuse-svn">GitHub</a></li>
+        </ul>
+      </nav>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <div class="hero">
+        <h1><span>Mount Subversion.</span> <span>Fetch Only What You Read.</span></h1>
+        <p class="lead">fuse-svn is a lean, read-only filesystem that shows every file of a Subversion revision without a checkout, and downloads content only when something reads it.</p>
+        <p class="actions">
+          <a class="button" href="#installation">Install fuse-svn</a>
+          <a href="https://github.com/afwlehmann/fuse-svn">View the Source on GitHub</a>
+        </p>
+
+        <div class="demo">
+          <section aria-labelledby="demo-session">
+            <h2 id="demo-session">Example Session</h2>
+<pre><code><i># Terminal 1: stays in the foreground, Ctrl-C unmounts</i>
+<b>$</b> fuse-svn mount https://svn.example.com/repo/trunk ~/trunk
+
+<i># Terminal 2: the whole tree is there, nothing downloaded yet</i>
+<b>$</b> cd ~/trunk &amp;&amp; ls
+Makefile  README  docs  src  tests
+<b>$</b> find . -name '*.h'
+./src/parser.h
+./tests/fixtures.h
+
+<i># The first read fetches the files in src/</i>
+<b>$</b> head -n 2 src/main.c
+#include &lt;stdio.h&gt;
+#include "parser.h"</code></pre>
+          </section>
+          <section class="disk" aria-labelledby="demo-disk">
+            <h2 id="demo-disk">What Is on Your Disk Now</h2>
+            <ul class="tree">
+              <li><span>trunk/</span>
+                <ul>
+                  <li><span>docs/ <small>listed</small></span></li>
+                  <li><span class="cached">src/ <small>cached</small></span>
+                    <ul>
+                      <li><span class="cached">main.c <small>cached</small></span></li>
+                      <li><span class="cached">parser.c <small>cached</small></span></li>
+                      <li><span class="cached">parser.h <small>cached</small></span></li>
+                    </ul>
+                  </li>
+                  <li><span>tests/ <small>listed</small></span></li>
+                  <li><span>Makefile <small>listed</small></span></li>
+                  <li><span>README <small>listed</small></span></li>
+                </ul>
+              </li>
+            </ul>
+          </section>
+        </div>
+      </div>
+
+      <section class="section" id="behaviour" aria-labelledby="behaviour-title">
+        <h2 id="behaviour-title">Behaviour</h2>
+        <div class="body">
+          <table class="ledger">
+            <caption>Ordinary tools work on the mount as on any directory. This is what each of them costs the Subversion server.</caption>
+            <thead>
+              <tr><th scope="col">You Do</th><th scope="col">The Server Sees</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Mount a URL</th>
+                <td><strong>One listing.</strong> <code class="keep">svn list -R</code> reads the whole tree, along with a few metadata queries.</td>
+              </tr>
+              <tr>
+                <th scope="row"><code class="keep">ls -R</code>, <code>find</code>, <code>stat</code></th>
+                <td><strong>Nothing.</strong> Names, sizes and attributes are already known.</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>head src/main.c</code></th>
+                <td><strong>One export</strong> of all files directly in <code>src/</code>.</td>
+              </tr>
+              <tr>
+                <th scope="row"><code>head src/parser.c</code></th>
+                <td><strong>Nothing.</strong> Its directory is already cached.</td>
+              </tr>
+              <tr>
+                <th scope="row"><code class="keep">grep -r</code>, <code class="keep">cp -r</code>, <code>rsync</code></th>
+                <td><strong>Batched exports.</strong> Reads that move quickly through neighbouring directories are fetched as one subtree instead of one directory at a time.</td>
+              </tr>
+              <tr>
+                <th scope="row">Leave a directory idle</th>
+                <td><strong>Nothing.</strong> Its content is deleted from the cache after ten minutes by default. The names stay, and the next read fetches it again.</td>
+              </tr>
+            </tbody>
+          </table>
+
+          <h3>A Revision That Never Moves</h3>
+          <p>HEAD is resolved once, when you mount, or you choose a revision yourself. Every read comes from that revision, so files don't change while you work, and cached content never goes stale. Mount again to see newer commits.</p>
+        </div>
+      </section>
+
+      <section class="section" id="how-it-works" aria-labelledby="how-title">
+        <h2 id="how-title">How It Works</h2>
+        <div class="body">
+          <p>Each mount is one process between the operating system and the <code>svn</code> command line client. It keeps the tree in memory and the content in a cache directory, as a single copy.</p>
+          <figure>
+            <div class="diagram" role="region" aria-label="Architecture Diagram, Scrollable" tabindex="0">
+              <img src="architecture.png" width="1760" height="1250" loading="lazy" alt="Applications talk to the kernel, which forwards requests to the fuse-svn process. Inside it, a filesystem adapter answers lookups from an immutable metadata tree and passes reads to the content store. The content store asks the Subversion client to export missing directories into the cache directory and reads files from there. A reaper thread has the content store delete idle directories. A control server answers the list, stats, prune and erase commands over a Unix socket.">
+            </div>
+            <figcaption>Architecture of fuse-svn. <a href="architecture.png">Open the Diagram at Full Size</a></figcaption>
+          </figure>
+          <dl class="terms">
+            <dt>Shared Fetches</dt>
+            <dd>When several programs read from the same directory at once, one of them triggers the export and the others wait for it.</dd>
+            <dt>Bounded Batches</dt>
+            <dd>A recursive read is fetched as one subtree only while the missing content stays below a limit, 256 MiB by default.</dd>
+            <dt>Safe Eviction</dt>
+            <dd>Directories with open files are never freed, even if a file stays open for days. The idle time starts when the last one is closed.</dd>
+            <dt>Quick Remounts</dt>
+            <dd>The cache stays on disk when you unmount. Mounting the same revision again takes it over, without what has been idle for too long. Every mount also deletes other unused caches that have expired.</dd>
+          </dl>
+        </div>
+      </section>
+
+      <section class="section" id="commands" aria-labelledby="commands-title">
+        <h2 id="commands-title">Commands</h2>
+        <div class="body">
+          <p><code>DIR</code> is any path inside a mount. Without it, <code>stats</code>, <code>prune</code> and <code>erase</code> cover all running mounts.</p>
+          <dl class="terms commands">
+            <dt><code>fuse-svn mount [OPTIONS] &lt;URL&gt; &lt;MOUNTPOINT&gt;</code></dt>
+            <dd>Mounts a repository, or any path inside it, on an existing empty directory.</dd>
+            <dt><code>fuse-svn list [--json]</code></dt>
+            <dd>Lists the running mounts.</dd>
+            <dt><code>fuse-svn stats [DIR] [--json]</code></dt>
+            <dd>Shows how much is cached compared to the total, the hit rate, and the number of exports and evictions.</dd>
+            <dt><code>fuse-svn prune [DIR] [--idle &lt;DURATION&gt;]</code></dt>
+            <dd>Frees content that has been idle for longer than <code>--evict-after</code>, or than the duration you give.</dd>
+            <dt><code>fuse-svn erase [DIR]</code></dt>
+            <dd>Frees all cached content, no matter how recently it was used.</dd>
+          </dl>
+
+          <p><code>prune</code> and <code>erase</code> report the number of files and bytes freed. They keep directories with open files. Without <code>DIR</code>, they also free caches left behind by earlier mounts.</p>
+
+          <h3>Mount Options</h3>
+          <dl class="terms options">
+            <dt><code>-r, --revision &lt;N&gt;</code></dt>
+            <dd>Revision to mount. Default: HEAD at mount time.</dd>
+            <dt><code>--evict-after &lt;DURATION&gt;</code></dt>
+            <dd>Free directories idle for this long, for example <code>90s</code> or <code>2h</code>. Default: <code>10m</code>; <code>0s</code> turns eviction off.</dd>
+            <dt><code>--batch-window &lt;DURATION&gt;</code></dt>
+            <dd>Fetches closer together than this count as one recursive read. Default: <code>2s</code>.</dd>
+            <dt><code>--max-batch-bytes &lt;N&gt;</code></dt>
+            <dd>Largest subtree fetched in one go. Default: 256 MiB.</dd>
+            <dt><code>--cache-dir &lt;DIR&gt;</code></dt>
+            <dd>Where content is cached. Default: <code>~/.cache/fuse-svn</code>, or below <code>$XDG_CACHE_HOME</code> if set.</dd>
+            <dt><code>--username &lt;NAME&gt;</code></dt>
+            <dd>Subversion user name.</dd>
+            <dt><code>--password-from-stdin</code></dt>
+            <dd>Read the password from standard input, so it never appears on a command line.</dd>
+            <dt><code>--trust-server-cert</code></dt>
+            <dd>Accept untrusted server certificates.</dd>
+            <dt><code>--allow-other</code></dt>
+            <dd>Let other users access the mount.</dd>
+          </dl>
+          <p class="note">The manual page, <code>man fuse-svn</code>, has the full details.</p>
+        </div>
+      </section>
+
+      <section class="section" id="installation" aria-labelledby="installation-title">
+        <h2 id="installation-title">Installation</h2>
+        <div class="body">
+          <p>fuse-svn is distributed as source; there are no prebuilt binaries. The commands below need <a href="https://nixos.org/download/">Nix</a> with flakes enabled. At run time, fuse-svn needs the <code>svn</code> client on your <code>PATH</code>.</p>
+
+          <h3>Run It with Nix</h3>
+          <div class="code" data-copy="Nix run command">
+<pre class="wrap"><code>mkdir -p ~/trunk
+nix run github:afwlehmann/fuse-svn -- mount https://svn.example.com/repo/trunk ~/trunk</code></pre>
+          </div>
+
+          <h3>Build It from Source</h3>
+          <p>The development shell provides the Rust toolchain and the Subversion client.</p>
+          <div class="code" data-copy="build commands">
+<pre class="wrap"><code>git clone https://github.com/afwlehmann/fuse-svn.git
+cd fuse-svn
+nix develop -c cargo build --release
+./target/release/fuse-svn --help</code></pre>
+          </div>
+
+          <h3>Mount at Login with Home Manager</h3>
+          <p>The flake exports a Home Manager module that runs each mount as a user service: systemd on Linux, launchd on macOS. It brings its own <code>svn</code> client. Add <code>github:afwlehmann/fuse-svn</code> as a flake input named <code>fuse-svn</code>, then:</p>
+          <div class="code" data-copy="Home Manager configuration">
+<pre tabindex="0" role="region" aria-label="Home Manager Configuration"><code>{
+  imports = [ fuse-svn.homeManagerModules.default ];
+
+  programs.fuse-svn = {
+    enable = true;
+    mounts.trunk = {
+      url = "https://svn.example.com/repo/trunk";
+      mountPoint = "/home/alice/svn/trunk";
+      evictAfter = "5m";
+    };
+  };
+}</code></pre>
+          </div>
+
+          <h3>Unmount</h3>
+          <p>Press Ctrl-C in the terminal that runs the mount, or use <code>fusermount3 -u ~/trunk</code> on Linux and <code>umount ~/trunk</code> on macOS.</p>
+        </div>
+      </section>
+
+      <section class="section" id="platforms" aria-labelledby="platforms-title">
+        <h2 id="platforms-title">Platforms</h2>
+        <div class="body">
+          <dl class="terms">
+            <dt>Linux</dt>
+            <dd>Needs <code>fusermount3</code>, which is part of the <code>fuse3</code> package.</dd>
+            <dt>macOS 27 or Later</dt>
+            <dd>Needs neither macFUSE nor a kernel extension. It uses an NFS backend that is still experimental.</dd>
+          </dl>
+        </div>
+      </section>
+
+      <section class="section" id="limitations" aria-labelledby="limitations-title">
+        <h2 id="limitations-title">Limitations</h2>
+        <div class="body">
+          <ul class="plain">
+            <li>The filesystem is read-only. To commit, you still need a working copy.</li>
+            <li><code>svn:externals</code> are not followed.</li>
+            <li>Files with an <code>svn:eol-style</code> other than LF can differ in size from the repository.</li>
+            <li>Keywords such as <code>$Id$</code> are not expanded, so that sizes stay exact.</li>
+            <li>A file larger than the batch limit is still fetched together with the other files in its directory.</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <p>fuse-svn is open source under the <a href="https://github.com/afwlehmann/fuse-svn/blob/main/LICENSE">MIT License</a>.</p>
+      <p><a href="https://github.com/afwlehmann/fuse-svn">Source</a> and <a href="https://github.com/afwlehmann/fuse-svn/issues">Issues</a> on GitHub</p>
+    </footer>
+  </div>
+</body>
+</html>

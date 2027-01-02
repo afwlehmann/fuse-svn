@@ -17,6 +17,7 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 |---|---|
 | `README.md` | commands, main options, Home Manager options, platforms, limitations or the development workflow change |
 | `man/fuse-svn.1` | any command, option, default, environment variable or file location changes |
+| `site/index.html` (website) | commands, mount options, defaults, installation, platforms, limitations or user-visible behaviour change |
 | `AGENTS.md` | modules, invariants, CI, release process or decisions change |
 | `docs/architecture.drawio.png` | components or their relations change (keep the embedded draw.io XML) |
 
@@ -63,6 +64,12 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 
 - `ci.yml`: matrix linux (`docker run` of the `nixos/nix` image pinned by digest, executing `ci/run.sh`) + macos (Nix installed at job start, same script). Runs hooks incl. secret scan (`pre-commit run --all-files`), clippy, tests, `nix build`. Caching is GitHub-native `actions/cache` only (Nix closure via local file:// cache, Cargo).
 - `release.yml`: described above; reuses `ci.yml` via `workflow_call`.
+- `pages.yml`: deploys `site/` to https://afwlehmann.github.io/fuse-svn/ when it changes on `main`.
+
+## Website (`site/`)
+
+- Hand-written HTML and CSS: no framework, build step or third-party requests (enforced by the CSP). It must work without JavaScript, from 360px width, in light and dark.
+- `site/architecture.png` is a symlink to the diagram in `docs/`, which is the only copy. If its size changes, adapt `width`/`height` in `index.html`.
 
 ## Decisions
 
