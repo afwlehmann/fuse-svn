@@ -76,10 +76,11 @@ pub struct MountArgs {
     /// Free cached content of directories idle for this long ("0s" disables eviction).
     #[arg(long, default_value = "10m", value_parser = humantime::parse_duration)]
     pub evict_after: Duration,
-    /// Consecutive directory fetches closer together than this count as a recursive scan.
+    /// A fetch this soon after the previous one, or after the last use of what that one fetched,
+    /// continues the same recursive scan ("0s" fetches every directory on its own).
     #[arg(long, default_value = "2s", value_parser = humantime::parse_duration)]
     pub batch_window: Duration,
-    /// Largest subtree (in bytes) fetched in one go when a recursive scan is detected.
+    /// Largest subtree (in bytes, with its cached part) fetched in one go for a recursive scan.
     #[arg(long, default_value_t = 256 * 1024 * 1024)]
     pub max_batch_bytes: u64,
     /// Subversion user name.

@@ -15,6 +15,8 @@ use fuse_svn::tree::{NodeKind, ROOT, Tree};
 struct Counting {
     inner: SvnCli,
     exports: Arc<AtomicUsize>,
+    /// Additional duration of every export.
+    delay: Duration,
 }
 
 impl SvnBackend for Counting {
@@ -29,6 +31,7 @@ impl SvnBackend for Counting {
     }
     fn export(&self, url: &str, rev: u64, depth: ExportDepth, dest: &Path) -> anyhow::Result<()> {
         self.exports.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
         self.inner.export(url, rev, depth, dest)
     }
 }
@@ -51,6 +54,10 @@ struct Fixture {
 /// Repository layout:
 /// a.txt, run.sh (executable), link -> a.txt, d1/f1, d1/d2/f2, d1/d3/f3, d1/d3/f4
 fn fixture(settings: Settings) -> Fixture {
+    slow_fixture(settings, Duration::ZERO)
+}
+
+fn slow_fixture(settings: Settings, delay: Duration) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     let wc = dir.path().join("wc");
@@ -94,6 +101,7 @@ fn fixture(settings: Settings) -> Fixture {
     let backend = Counting {
         inner: cli,
         exports: Arc::clone(&exports),
+        delay,
     };
     let store = ContentStore::new(
         backend,
@@ -406,13 +414,57 @@ fn escalated_fetch_counts_everything_it_transfers() {
         batch_window: Duration::from_secs(3600),
         ..Settings::default()
     });
+    read_all(&f.store, "d1/d2/f2");
+    assert_eq!(f.store.stats().bytes_fetched, 4);
+    // Exports d1 with everything below, including d2, which is cached already.
+    read_all(&f.store, "d1/f1");
+    let stats = f.store.stats();
+    assert_eq!((stats.exports, stats.dirs_cached), (2, 3));
+    assert_eq!(stats.bytes_fetched, 4 + 19);
+}
+
+#[test]
+fn escalated_fetch_is_no_larger_than_needed() {
+    let f = fixture(Settings {
+        batch_window: Duration::from_secs(3600),
+        ..Settings::default()
+    });
     read_all(&f.store, "a.txt");
-    assert_eq!(f.store.stats().bytes_fetched, 21);
-    // Exports the whole tree, including the root files that are cached already.
+    // Everything that is missing is below d1.
     read_all(&f.store, "d1/f1");
     let stats = f.store.stats();
     assert_eq!((stats.exports, stats.dirs_cached), (2, 4));
-    assert_eq!(stats.bytes_fetched, 21 + stats.bytes_total);
+    assert_eq!(stats.bytes_fetched, stats.bytes_total);
+}
+
+#[test]
+fn slow_exports_and_reads_do_not_end_a_scan() {
+    let batch_window = Duration::from_millis(400);
+    let settings = Settings {
+        batch_window,
+        ..Settings::default()
+    };
+    // The window starts when the export is done.
+    let f = slow_fixture(settings, batch_window * 2);
+    read_all(&f.store, "d1/d2/f2");
+    read_all(&f.store, "d1/f1");
+    assert_eq!(f.store.stats().dirs_cached, 3);
+
+    // It starts again when a file of that export is closed.
+    let f = fixture(settings);
+    let i = ino(&f.store, "d1/d2/f2");
+    let fh = f.store.open(i).unwrap();
+    std::thread::sleep(batch_window * 2);
+    f.store.release(i, fh);
+    read_all(&f.store, "d1/f1");
+    assert_eq!(f.store.stats().dirs_cached, 3);
+
+    // Later fetches are unrelated.
+    let f = fixture(settings);
+    read_all(&f.store, "d1/d2/f2");
+    std::thread::sleep(batch_window * 2);
+    read_all(&f.store, "d1/f1");
+    assert_eq!(f.store.stats().dirs_cached, 2);
 }
 
 #[test]

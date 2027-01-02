@@ -157,17 +157,26 @@ impl Tree {
         let mut out = vec![dir];
         let mut i = 0;
         while i < out.len() {
-            if let Some(node) = self.get(out[i]) {
-                out.extend(
-                    node.children
-                        .iter()
-                        .filter(|(_, c)| self.get(*c).is_some_and(|n| n.kind == NodeKind::Dir))
-                        .map(|(_, c)| *c),
-                );
-            }
+            out.extend(self.dirs_in(out[i]));
             i += 1;
         }
         out
+    }
+
+    /// Directories directly inside `dir`.
+    pub fn dirs_in(&self, dir: Ino) -> impl Iterator<Item = Ino> + '_ {
+        self.get(dir)
+            .into_iter()
+            .flat_map(|n| &n.children)
+            .map(|(_, c)| *c)
+            .filter(|c| self.get(*c).is_some_and(|n| n.kind == NodeKind::Dir))
+    }
+
+    /// `ino` and the directories above it, up to the root.
+    pub fn ancestors(&self, ino: Ino) -> impl Iterator<Item = Ino> + '_ {
+        std::iter::successors(Some(ino), |i| {
+            (*i != ROOT).then(|| self.get(*i).map_or(ROOT, |n| n.parent))
+        })
     }
 
     /// Non-directory children of `dir`.

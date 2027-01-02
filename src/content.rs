@@ -1,10 +1,10 @@
 //! On-demand content cache: batching, de-duplication and eviction.
 //!
 //! Content is fetched per *directory*: the first access to any file fetches all files of
-//! its directory in a single `svn export`. When accesses hop between neighbouring
-//! directories (a recursive scan such as `grep -r`), the fetch is escalated to a whole
-//! subtree. Cached content is immutable (the revision is pinned) and is deleted again once
-//! a directory has been idle for the configured time.
+//! its directory in a single `svn export`. When fetches follow each other like those of a
+//! recursive scan such as `grep -r`, in whatever order it visits the directories, they are
+//! escalated to ever larger subtrees. Cached content is immutable (the revision is pinned)
+//! and is deleted again once a directory has been idle for the configured time.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -24,9 +24,11 @@ use crate::tree::{Ino, NodeKind, ROOT, Tree};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Settings {
-    /// Two fetches closer together than this count as one recursive scan.
+    /// A fetch this soon after the previous one has ended, or after the last use of what that
+    /// one has fetched, continues the same scan. Zero turns escalation off.
     pub batch_window: Duration,
-    /// Upper bound for the content size of an escalated subtree fetch.
+    /// Upper bound for the content size of an escalated subtree fetch, including content that
+    /// is cached already and transferred again.
     pub max_batch_bytes: u64,
     /// Idle time after which the content of a directory expires; zero means never.
     pub evict_after: Duration,
@@ -91,48 +93,138 @@ pub enum Plan {
     Subtree(Ino),
 }
 
-/// Decides how to satisfy a request for the content of directory `target`.
+/// Each unit of evidence doubles the number of directories that a fetch may cover. A step that
+/// looks like part of a recursive scan counts more than one that merely comes soon after the
+/// previous fetch. The latter still counts, so that no order of traversal, not even a random or
+/// parallel one, needs more than a logarithmic number of fetches (within `max_batch_bytes`).
+const EVIDENCE_OF_SCAN_STEP: u32 = 3;
+const EVIDENCE_OF_OTHER_STEP: u32 = 1;
+const MAX_EVIDENCE: u32 = 32;
+
+/// Cached content that may be transferred again per directory of the budget, on top of as much as
+/// the new content. Running `svn` once more takes about as long as transferring this.
+const REFETCH_ALLOWANCE: u64 = 1024 * 1024;
+
+/// What a series of fetches in quick succession tells about the access pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scan {
+    /// The directory requested last.
+    target: Ino,
+    /// The deepest directory that contains all requested ones.
+    scope: Ino,
+    evidence: u32,
+    /// Directories with files that were fetched so far.
+    dirs_fetched: u64,
+}
+
+impl Scan {
+    pub fn start(target: Ino) -> Scan {
+        Scan {
+            target,
+            scope: target,
+            evidence: 0,
+            dirs_fetched: 0,
+        }
+    }
+
+    /// The scan after `target` turned out to be the next directory to fetch.
+    pub fn step(self, tree: &Tree, target: Ino, is_uncached: impl Fn(Ino) -> bool) -> Scan {
+        let evidence = if target == self.target {
+            0
+        } else if is_scan_step(tree, self.target, target, is_uncached) {
+            EVIDENCE_OF_SCAN_STEP
+        } else {
+            EVIDENCE_OF_OTHER_STEP
+        };
+        Scan {
+            target,
+            scope: common_ancestor(tree, self.scope, target),
+            evidence: (self.evidence + evidence).min(MAX_EVIDENCE),
+            ..self
+        }
+    }
+
+    fn fetched(self, dirs: u64) -> Scan {
+        Scan {
+            dirs_fetched: self.dirs_fetched + dirs,
+            ..self
+        }
+    }
+}
+
+fn common_ancestor(tree: &Tree, a: Ino, b: Ino) -> Ino {
+    let above_a: Vec<Ino> = tree.ancestors(a).collect();
+    tree.ancestors(b)
+        .find(|i| above_a.contains(i))
+        .unwrap_or(ROOT)
+}
+
+/// Whether a recursive scan would proceed from directory `prev` to `target`.
+fn is_scan_step(tree: &Tree, prev: Ino, target: Ino, is_uncached: impl Fn(Ino) -> bool) -> bool {
+    let is_done = |d: Ino| !is_uncached(d) || tree.files_in(d).is_empty();
+    let common = common_ancestor(tree, prev, target);
+    // Descending.
+    if common == prev {
+        return true;
+    }
+    let parent_of = |i: Ino| tree.get(i).map_or(ROOT, |n| n.parent);
+    let (prev_parent, target_parent) = (parent_of(prev), parent_of(target));
+    if target != ROOT && prev_parent == target_parent {
+        return true;
+    }
+    // Depth-first scans only leave a directory once everything below it is done.
+    let left = tree.ancestors(prev).take_while(|i| *i != common).last();
+    if left.is_some_and(|d| tree.subtree_dirs(d).into_iter().all(is_done)) {
+        return true;
+    }
+    // Breadth-first scans do all siblings, and have done the level above.
+    target != ROOT && is_done(target_parent) && tree.dirs_in(prev_parent).all(is_done)
+}
+
+/// Decides how to satisfy a request for the content of the directory that `scan` arrived at.
 ///
-/// `previous` is the directory fetched last and how long ago that was. A fetch right after
-/// one of a sibling or parent directory looks like a recursive scan, so the whole
-/// neighbourhood is fetched at once, as long as its uncached part stays below `max_bytes`.
+/// Picks the largest enclosing subtree with at most as many uncached directories as the evidence
+/// for a recursive scan justifies. Outside the scope of the scan, where it may never get to, that
+/// is at most as many as it has fetched so far. The whole subtree, including what is cached
+/// already, stays within `max_batch_bytes`.
 pub fn plan(
     tree: &Tree,
     settings: &Settings,
-    previous: Option<(Ino, Duration)>,
-    target: Ino,
+    scan: &Scan,
     is_uncached: impl Fn(Ino) -> bool,
 ) -> Plan {
-    let parent_of = |i: Ino| tree.get(i).map_or(ROOT, |n| n.parent);
-    let scan_root = previous
-        .filter(|(_, age)| *age <= settings.batch_window)
-        .and_then(|(prev, _)| {
-            if target == ROOT || prev == target {
-                None
-            } else if parent_of(prev) == parent_of(target) {
-                Some(parent_of(target))
-            } else if parent_of(target) == prev {
-                Some(target)
-            } else {
-                None
+    let mut best = Plan::DirFiles(scan.target);
+    let mut best_new_dirs = 1;
+    let mut budget = 1u64 << scan.evidence;
+    let (mut new_dirs, mut new_bytes, mut cached_bytes) = (0u64, 0u64, 0u64);
+    let mut below = None;
+    for root in tree.ancestors(scan.target) {
+        // What `root` adds to the subtree looked at before.
+        let mut pending = vec![root];
+        while let Some(dir) = pending.pop() {
+            let bytes = tree.dir_bytes(dir);
+            if !is_uncached(dir) {
+                cached_bytes += bytes;
+            } else if !tree.files_in(dir).is_empty() {
+                new_dirs += 1;
+                new_bytes += bytes;
             }
-        });
-    match scan_root {
-        Some(root) => {
-            let bytes: u64 = tree
-                .subtree_dirs(root)
-                .into_iter()
-                .filter(|d| is_uncached(*d))
-                .map(|d| tree.dir_bytes(d))
-                .sum();
-            if bytes <= settings.max_batch_bytes {
-                Plan::Subtree(root)
-            } else {
-                Plan::DirFiles(target)
+            if new_dirs > budget || new_bytes + cached_bytes > settings.max_batch_bytes {
+                return best;
             }
+            pending.extend(tree.dirs_in(dir).filter(|d| Some(*d) != below));
         }
-        None => Plan::DirFiles(target),
+        let refetch_limit = new_bytes.saturating_add(budget.saturating_mul(REFETCH_ALLOWANCE));
+        if new_dirs > best_new_dirs && cached_bytes <= refetch_limit {
+            best = Plan::Subtree(root);
+            best_new_dirs = new_dirs;
+        }
+        if root == scan.scope {
+            budget = budget.min(scan.dirs_fetched);
+        }
+        below = Some(root);
     }
+    best
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +242,18 @@ struct DirInfo {
     last_access: Instant,
     /// Open handles plus accesses in progress; a pinned directory is never evicted.
     pins: u32,
+    /// The fetch that brought its content, zero if an earlier mount did.
+    fetch_id: u64,
+}
+
+/// The scan that the next fetch may continue.
+#[derive(Debug, Clone, Copy)]
+struct RecentScan {
+    scan: Scan,
+    /// Its latest fetch.
+    fetch_id: u64,
+    /// When that fetch ended or its content was used last.
+    last_activity: Instant,
 }
 
 /// Number and size of a set of directories, according to the tree.
@@ -183,7 +287,9 @@ struct Counters {
 #[derive(Default)]
 struct Inner {
     dirs: HashMap<Ino, DirInfo>,
-    last_fetch: Option<(Ino, Instant)>,
+    recent_scan: Option<RecentScan>,
+    last_fetch_id: u64,
+    fetches_running: u32,
     handles: HashMap<u64, File>,
     next_handle: u64,
     counters: Counters,
@@ -199,6 +305,7 @@ impl Inner {
             state,
             last_access: now,
             pins: 0,
+            fetch_id: 0,
         });
         info.state = state;
         info.last_access = now;
@@ -207,14 +314,40 @@ impl Inner {
     fn pin(&mut self, dir: Ino) {
         if let Some(info) = self.dirs.get_mut(&dir) {
             info.pins += 1;
-            info.last_access = Instant::now();
+            self.note_use(dir);
         }
+    }
+
+    fn note_use(&mut self, dir: Ino) {
+        let now = Instant::now();
+        if let Some(info) = self.dirs.get_mut(&dir) {
+            info.last_access = now;
+            // A scan that is busy reading what it has fetched is still going on.
+            if let Some(recent) = &mut self.recent_scan
+                && recent.fetch_id == info.fetch_id
+            {
+                recent.last_activity = now;
+            }
+        }
+    }
+
+    /// The scan that a fetch of `target` belongs to.
+    fn scan_to(&self, tree: &Tree, batch_window: Duration, target: Ino) -> Scan {
+        self.recent_scan
+            .filter(|r| {
+                !batch_window.is_zero()
+                    && (self.fetches_running > 0 || r.last_activity.elapsed() <= batch_window)
+            })
+            .map_or(Scan::start(target), |r| {
+                r.scan
+                    .step(tree, target, |d| self.state(d) == DirState::Uncached)
+            })
     }
 
     fn unpin(&mut self, dir: Ino) {
         if let Some(info) = self.dirs.get_mut(&dir) {
             info.pins = info.pins.saturating_sub(1);
-            info.last_access = Instant::now();
+            self.note_use(dir);
         }
     }
 }
@@ -394,8 +527,8 @@ impl<B: SvnBackend> ContentStore<B> {
                 }
             }
             let now = Instant::now();
-            let previous = inner.last_fetch.map(|(d, at)| (d, now.duration_since(at)));
-            let plan = plan(&self.tree, &self.settings, previous, dir, |d| {
+            let scan = inner.scan_to(&self.tree, self.settings.batch_window, dir);
+            let plan = plan(&self.tree, &self.settings, &scan, |d| {
                 inner.state(d) == DirState::Uncached
             });
             let claimed: Vec<Ino> = match plan {
@@ -407,10 +540,21 @@ impl<B: SvnBackend> ContentStore<B> {
                     .filter(|d| inner.state(*d) == DirState::Uncached)
                     .collect(),
             };
+            inner.last_fetch_id += 1;
+            inner.fetches_running += 1;
+            let fetch_id = inner.last_fetch_id;
             for d in &claimed {
                 inner.set_state(*d, DirState::Fetching, now);
+                if let Some(info) = inner.dirs.get_mut(d) {
+                    info.fetch_id = fetch_id;
+                }
             }
-            inner.last_fetch = Some((dir, now));
+            let has_files = |d: &&Ino| !self.tree.files_in(**d).is_empty();
+            inner.recent_scan = Some(RecentScan {
+                scan: scan.fetched(claimed.iter().filter(has_files).count() as u64),
+                fetch_id,
+                last_activity: now,
+            });
             (plan, claimed)
         };
 
@@ -431,9 +575,16 @@ impl<B: SvnBackend> ContentStore<B> {
         for d in &claimed {
             inner.set_state(*d, outcome, now);
         }
+        inner.fetches_running -= 1;
         if result.is_ok() {
             inner.counters.bytes_fetched += bytes;
+            if let Some(recent) = &mut inner.recent_scan {
+                recent.last_activity = now;
+            }
             inner.pin(dir);
+        } else {
+            // Start over with single directories, in case only a part of a subtree is unreadable.
+            inner.recent_scan = None;
         }
         drop(inner);
         self.settled.notify_all();
@@ -673,7 +824,9 @@ impl Drop for Reaper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::tests::sample;
+    use crate::svn::EntryKind;
+    use crate::tree::tests::{entry, sample};
+    use std::collections::HashSet;
 
     fn settings() -> Settings {
         Settings {
@@ -682,84 +835,255 @@ mod tests {
         }
     }
 
-    fn dirs(t: &Tree) -> (Ino, Ino, Ino) {
-        let src = t.lookup(ROOT, "src").unwrap();
-        let lib = t.lookup(src, "lib").unwrap();
-        (ROOT, src, lib)
-    }
-
     #[test]
     fn first_fetch_is_single_directory() {
         let t = sample();
-        let (_, src, _) = dirs(&t);
+        let src = t.find_dir("src").unwrap();
         assert_eq!(
-            plan(&t, &settings(), None, src, |_| true),
+            plan(&t, &settings(), &Scan::start(src), |_| true),
             Plan::DirFiles(src)
         );
     }
 
     #[test]
-    fn descending_escalates_to_subtree_of_target() {
-        let t = sample();
-        let (_, src, lib) = dirs(&t);
-        let prev = Some((src, Duration::from_millis(10)));
+    fn child_before_parent_is_a_scan() {
+        let t = generated(2, 3, &[], 10);
+        let [child, parent] = ["d0/d1/d0", "d0/d1"].map(|p| t.find_dir(p).unwrap());
+        let is_uncached = |d| d != child;
+        let scan = Scan::start(child).step(&t, parent, is_uncached);
+        assert_eq!(scan.evidence, EVIDENCE_OF_SCAN_STEP);
         assert_eq!(
-            plan(&t, &settings(), prev, lib, |_| true),
-            Plan::Subtree(lib)
+            plan(&t, &settings(), &scan, is_uncached),
+            Plan::Subtree(parent)
         );
-    }
-
-    #[test]
-    fn sibling_escalates_to_parent_subtree() {
-        let t = Tree::build(
-            &[
-                crate::tree::tests::entry("a", crate::svn::EntryKind::Dir, 0),
-                crate::tree::tests::entry("b", crate::svn::EntryKind::Dir, 0),
-            ],
-            &Default::default(),
-            std::time::UNIX_EPOCH,
-        );
-        let a = t.lookup(ROOT, "a").unwrap();
-        let b = t.lookup(ROOT, "b").unwrap();
-        let prev = Some((a, Duration::from_millis(10)));
-        assert_eq!(
-            plan(&t, &settings(), prev, b, |_| true),
-            Plan::Subtree(ROOT)
-        );
-    }
-
-    #[test]
-    fn stale_previous_fetch_does_not_escalate() {
-        let t = sample();
-        let (_, src, lib) = dirs(&t);
-        let prev = Some((src, Duration::from_secs(60)));
-        assert_eq!(
-            plan(&t, &settings(), prev, lib, |_| true),
-            Plan::DirFiles(lib)
-        );
-    }
-
-    #[test]
-    fn oversized_subtree_falls_back_to_directory() {
-        let t = sample();
-        let (_, src, lib) = dirs(&t);
+        // What is cached is transferred, too, and counts towards the limit.
         let tiny = Settings {
-            max_batch_bytes: 1,
+            max_batch_bytes: 29,
             ..settings()
         };
-        let prev = Some((src, Duration::from_millis(10)));
-        assert_eq!(plan(&t, &tiny, prev, lib, |_| true), Plan::DirFiles(lib));
+        assert_eq!(plan(&t, &tiny, &scan, is_uncached), Plan::DirFiles(parent));
     }
 
     #[test]
-    fn already_cached_directories_do_not_count_towards_budget() {
-        let t = sample();
-        let (_, src, lib) = dirs(&t);
-        let tiny = Settings {
-            max_batch_bytes: 1,
+    fn large_cached_content_is_not_transferred_again() {
+        let entries = [("big/f", 200 * REFETCH_ALLOWANCE), ("a/f", 1), ("b/f", 1)]
+            .map(|(path, size)| entry(path, EntryKind::File, size));
+        let t = Tree::build(&entries, &Default::default(), std::time::UNIX_EPOCH);
+        let [big, a] = ["big", "a"].map(|p| t.find_dir(p).unwrap());
+        let scan = Scan::start(big).step(&t, a, |d| d != big);
+        let plan_with =
+            |is_uncached: &dyn Fn(Ino) -> bool| plan(&t, &Settings::default(), &scan, is_uncached);
+        assert_eq!(plan_with(&|d| d != big), Plan::DirFiles(a));
+        // Without anything cached, the same export is worth it.
+        assert_eq!(plan_with(&|_| true), Plan::Subtree(ROOT));
+    }
+
+    /// `width` directories per directory, `depth` levels deep, with one file of `size` bytes
+    /// each. Those on a level in `without_files` contain directories only.
+    fn generated(width: usize, depth: usize, without_files: &[usize], size: u64) -> Tree {
+        let mut entries = Vec::new();
+        let mut level = vec![String::new()];
+        for n in 0..=depth {
+            if !without_files.contains(&n) {
+                let files = level.iter().map(|d| format!("{d}f"));
+                entries.extend(files.map(|f| entry(&f, EntryKind::File, size)));
+            }
+            level = level
+                .iter()
+                .flat_map(|d| (0..width).map(move |i| format!("{d}d{i}/")))
+                .collect();
+        }
+        Tree::build(&entries, &Default::default(), std::time::UNIX_EPOCH)
+    }
+
+    /// A tree of irregular shape.
+    fn uneven() -> Tree {
+        let full = generated(6, 4, &[], 10);
+        let entries: Vec<_> = full
+            .subtree_dirs(ROOT)
+            .into_iter()
+            .filter(|d| disorder(*d).is_multiple_of(5))
+            .map(|d| entry(&format!("{}/f", full.path(d)), EntryKind::File, 10))
+            .collect();
+        Tree::build(&entries, &Default::default(), std::time::UNIX_EPOCH)
+    }
+
+    fn disorder(ino: Ino) -> u64 {
+        ino.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(20)
+    }
+
+    fn shuffle(dirs: &mut [Ino]) {
+        dirs.sort_by_key(|d| disorder(*d));
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Order {
+        Pre,
+        Post,
+        /// A directory's files come between its subdirectories, as in a listing sorted by name.
+        Mixed,
+        Breadth,
+        /// Like that of parallel readers, with nothing to recognise.
+        Random,
+    }
+
+    /// `dir` and everything below it in the order in which a program may visit it.
+    fn visit(t: &Tree, dir: Ino, order: Order, sort: fn(&mut [Ino])) -> Vec<Ino> {
+        let children = |d: Ino| {
+            let mut children: Vec<Ino> = t.dirs_in(d).collect();
+            sort(&mut children);
+            children
+        };
+        match order {
+            Order::Random => {
+                let mut dirs = t.subtree_dirs(dir);
+                shuffle(&mut dirs);
+                dirs
+            }
+            Order::Breadth => {
+                let mut dirs = vec![dir];
+                let mut i = 0;
+                while i < dirs.len() {
+                    dirs.extend(children(dirs[i]));
+                    i += 1;
+                }
+                dirs
+            }
+            Order::Pre | Order::Post | Order::Mixed => {
+                let children = children(dir);
+                let before = match order {
+                    Order::Pre => 0,
+                    Order::Post => children.len(),
+                    _ => children.len() / 2,
+                };
+                let below = |dirs: &[Ino]| -> Vec<Ino> {
+                    dirs.iter()
+                        .flat_map(|d| visit(t, *d, order, sort))
+                        .collect()
+                };
+                [
+                    below(&children[..before]),
+                    vec![dir],
+                    below(&children[before..]),
+                ]
+                .concat()
+            }
+        }
+    }
+
+    fn all_orders(t: &Tree, dir: Ino) -> Vec<(Order, Vec<Ino>)> {
+        let sorts: [fn(&mut [Ino]); 3] = [|_| (), |d| d.reverse(), shuffle];
+        [
+            Order::Pre,
+            Order::Post,
+            Order::Mixed,
+            Order::Breadth,
+            Order::Random,
+        ]
+        .into_iter()
+        .flat_map(|o| sorts.map(|sort| (o, visit(t, dir, o, sort))))
+        .collect()
+    }
+
+    #[derive(Debug, Default)]
+    struct Outcome {
+        exports: usize,
+        bytes: u64,
+        largest_export: u64,
+        /// Directories with files only.
+        fetched: HashSet<Ino>,
+    }
+
+    /// Reads directories in quick succession.
+    fn read(t: &Tree, settings: &Settings, dirs: &[Ino]) -> Outcome {
+        let mut out = Outcome::default();
+        let mut scan: Option<Scan> = None;
+        for dir in dirs.iter().filter(|d| !t.files_in(**d).is_empty()) {
+            if out.fetched.contains(dir) {
+                continue;
+            }
+            let is_uncached = |d: Ino| !out.fetched.contains(&d);
+            let next = scan.map_or(Scan::start(*dir), |s| s.step(t, *dir, is_uncached));
+            let exported = match plan(t, settings, &next, is_uncached) {
+                Plan::DirFiles(d) => vec![d],
+                Plan::Subtree(d) => t.subtree_dirs(d),
+            };
+            assert!(exported.contains(dir));
+            let bytes = Usage::of(t, &exported).bytes;
+            let before = out.fetched.len();
+            let with_files = exported.into_iter().filter(|d| !t.files_in(*d).is_empty());
+            out.fetched.extend(with_files);
+            scan = Some(next.fetched((out.fetched.len() - before) as u64));
+            out.exports += 1;
+            out.bytes += bytes;
+            out.largest_export = out.largest_export.max(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn scans_in_any_order_need_few_exports() {
+        for (name, tree, limit) in [
+            ("156 directories", generated(5, 3, &[], 1024 * 1024), 7),
+            ("irregular", uneven(), 7),
+            ("files in leaves only", generated(5, 3, &[0, 1, 2], 10), 7),
+            (
+                "files in every other level",
+                generated(4, 4, &[1, 3], 10),
+                7,
+            ),
+            ("2001 directories, flat", generated(2000, 1, &[], 10), 7),
+            ("19531 directories", generated(5, 6, &[], 10), 10),
+            ("chain of 61 directories", generated(1, 60, &[], 10), 10),
+        ] {
+            let total = Usage::of(&tree, &tree.subtree_dirs(ROOT)).bytes;
+            for (order, dirs) in all_orders(&tree, ROOT) {
+                let out = read(&tree, &Settings::default(), &dirs);
+                let Outcome { exports, bytes, .. } = out;
+                println!("{name}, {order:?}: {exports} exports, {bytes} of {total} bytes");
+                let limit = if order == Order::Random { 16 } else { limit };
+                assert!(exports <= limit, "{name}, {order:?}: {exports} exports");
+                assert!(bytes * 2 <= 5 * total, "{name}, {order:?}: {bytes} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_of_a_part_fetches_little_else() {
+        let t = generated(6, 4, &[], 10);
+        let part = t.find_dir("d2/d3").unwrap();
+        let wanted = t.subtree_dirs(part).len();
+        for (order, dirs) in all_orders(&t, part) {
+            let Outcome {
+                exports, fetched, ..
+            } = read(&t, &Settings::default(), &dirs);
+            assert!(exports <= 8, "{order:?}: {exports} exports");
+            assert!(fetched.len() <= 2 * wanted, "{order:?}: {}", fetched.len());
+        }
+    }
+
+    #[test]
+    fn unrelated_accesses_fetch_little_else() {
+        let t = generated(10, 3, &[], 10);
+        let dirs = ["d1/d2/d3", "d8/d5/d1", "d4/d0/d7", "d6/d9"].map(|p| t.find_dir(p).unwrap());
+        let fetched = |dirs: &[Ino]| read(&t, &Settings::default(), dirs).fetched.len();
+        assert_eq!(fetched(&dirs[..2]), 2);
+        assert_eq!(fetched(&dirs), 4);
+    }
+
+    #[test]
+    fn limit_leads_to_smaller_subtrees() {
+        // Everything below one of the topmost directories is 310 bytes.
+        let t = generated(5, 3, &[], 10);
+        let limited = Settings {
+            max_batch_bytes: 400,
             ..settings()
         };
-        let prev = Some((src, Duration::from_millis(10)));
-        assert_eq!(plan(&t, &tiny, prev, lib, |_| false), Plan::Subtree(lib));
+        for (order, dirs) in all_orders(&t, ROOT) {
+            let out = read(&t, &limited, &dirs);
+            println!("limited, {order:?}: {} exports", out.exports);
+            assert!(out.largest_export <= 400, "{order:?}: {out:?}");
+            assert!(out.exports <= 20, "{order:?}: {} exports", out.exports);
+        }
     }
 }
