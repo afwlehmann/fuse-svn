@@ -46,24 +46,24 @@ jobs:
             image: ""
             image_id: none
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # full history for the commit message check
 
       - name: Install Nix (macOS)
         if: matrix.name == 'macos'
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v32
         with:
           install_url: https://releases.nixos.org/nix/nix-${{ env.NIX_VERSION }}/install
 
       - name: Nix store cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/nix-cache
           key: nix-${{ matrix.name }}-${{ env.NIX_VERSION }}-${{ matrix.image_id }}-${{ hashFiles('flake.lock', 'flake.nix') }}
 
       - name: Cargo cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
