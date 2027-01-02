@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use fuse_svn::content::{ContentStore, Evicted, Settings, Stats};
+use fuse_svn::content::{ContentStore, Evicted, SavedDir, Settings, Stats};
 use fuse_svn::svn::{ExportDepth, ListEntry, RepoInfo, SpecialPaths, SvnBackend, SvnCli};
 use fuse_svn::tree::{NodeKind, ROOT, Tree};
 
@@ -111,6 +111,16 @@ fn fixture(settings: Settings) -> Fixture {
     }
 }
 
+/// The content of one directory was freed.
+fn evicted(files: u64, bytes: u64) -> Evicted {
+    Evicted {
+        dirs: 1,
+        files,
+        bytes,
+        dirs_in_use: 0,
+    }
+}
+
 fn ino(store: &ContentStore<Counting>, path: &str) -> u64 {
     path.split('/')
         .fold(ROOT, |p, n| store.tree().lookup(p, n).expect(path))
@@ -181,7 +191,7 @@ fn idle_directories_are_evicted_and_refetched() {
     let later = Instant::now() + Duration::from_secs(7200);
     assert_eq!(
         f.store.evict_idle(later, Duration::from_secs(3600)),
-        Evicted { dirs: 1, bytes: 4 }
+        evicted(1, 4)
     );
     assert!(!cached.exists());
     assert_eq!(read_all(&f.store, "d1/f1"), "one\n");
@@ -197,14 +207,17 @@ fn directories_with_open_files_are_not_evicted() {
     let later = Instant::now() + Duration::from_hours(30 * 24);
     assert_eq!(
         f.store.evict_idle(later, Duration::from_secs(3600)),
-        Evicted::default()
+        Evicted {
+            dirs_in_use: 1,
+            ..Evicted::default()
+        }
     );
     assert!(f.store.cache_path(i).exists());
     assert_eq!(f.store.read(fh, 0, 16).unwrap(), b"one\n");
     f.store.release(i, fh);
     assert_eq!(
         f.store.evict_idle(later, Duration::from_secs(3600)),
-        Evicted { dirs: 1, bytes: 4 }
+        evicted(1, 4)
     );
 }
 
@@ -219,6 +232,73 @@ fn idle_time_starts_when_the_file_is_closed() {
     assert_eq!(f.store.evict_idle(Instant::now(), idle).dirs, 0);
     std::thread::sleep(idle);
     assert_eq!(f.store.evict_idle(Instant::now(), idle).dirs, 1);
+}
+
+/// Figures after a new store has restored what `f` left behind, with `change` applied in between.
+fn restored(f: &Fixture, change: impl FnOnce(&mut Vec<SavedDir>)) -> (ContentStore<SvnCli>, Stats) {
+    let mut saved = f.store.saved_dirs();
+    change(&mut saved);
+    let store = ContentStore::new(
+        SvnCli::default(),
+        Arc::new(f.store.tree().clone()),
+        format!("file://{}", f.dir.path().join("repo").display()),
+        2,
+        f.store.cache_path(ROOT),
+        Settings::default(),
+    )
+    .unwrap();
+    store.restore(&saved);
+    let stats = store.stats();
+    (store, stats)
+}
+
+#[test]
+fn content_survives_a_remount() {
+    let f = fixture(unbatched());
+    for path in ["a.txt", "d1/d2/f2"] {
+        read_all(&f.store, path);
+    }
+    let before = f.store.stats();
+    let (_, stats) = restored(&f, |_| {});
+    assert_eq!(stats.dirs_cached, 2);
+    assert_eq!(stats.files_cached, before.files_cached);
+    assert_eq!((stats.hits, stats.exports), (0, 0));
+}
+
+#[test]
+fn expired_content_is_not_restored() {
+    let f = fixture(unbatched());
+    for path in ["d1/f1", "d1/d2/f2"] {
+        read_all(&f.store, path);
+    }
+    let (store, stats) = restored(&f, |saved| {
+        let old = saved.iter_mut().find(|d| d.path == "d1/d2").unwrap();
+        old.last_access -= Duration::from_secs(601);
+    });
+    assert_eq!(stats.dirs_cached, 1);
+    assert!(!store.cache_path(ino(&f.store, "d1/d2")).exists());
+    // The time that has passed since the last access counts after the remount, too.
+    assert_eq!(store.prune(None).dirs, 0);
+}
+
+#[test]
+fn damaged_content_is_fetched_again() {
+    let f = fixture(unbatched());
+    for path in ["d1/f1", "d1/d2/f2", "d1/d3/f3"] {
+        read_all(&f.store, path);
+    }
+    fs::write(f.store.cache_path(ino(&f.store, "d1/f1")), "x").unwrap();
+    fs::remove_file(f.store.cache_path(ino(&f.store, "d1/d3/f4"))).unwrap();
+    let (store, stats) = restored(&f, |saved| {
+        saved.push(SavedDir {
+            path: "no/such/dir".into(),
+            last_access: SystemTime::now(),
+        });
+    });
+    assert_eq!(stats.dirs_cached, 1);
+    let i = ino(&f.store, "d1/f1");
+    let fh = store.open(i).unwrap();
+    assert_eq!(store.read(fh, 0, 16).unwrap(), b"one\n");
 }
 
 #[test]
@@ -284,8 +364,14 @@ fn stats_follow_accesses_and_evictions() {
     assert_eq!(f.store.stats(), used);
 
     // Only the directory without open files goes.
-    let evicted = f.store.evict_idle(Instant::now(), Duration::ZERO);
-    assert_eq!(evicted, Evicted { dirs: 1, bytes: 11 });
+    let freed = f.store.evict_idle(Instant::now(), Duration::ZERO);
+    assert_eq!(
+        freed,
+        Evicted {
+            dirs_in_use: 1,
+            ..evicted(2, 11)
+        }
+    );
     let pruned = Stats {
         dirs_cached: 1,
         files_cached: 3,
@@ -298,8 +384,8 @@ fn stats_follow_accesses_and_evictions() {
 
     // The symlink reads left no pin behind.
     f.store.release(i, fh);
-    let evicted = f.store.evict_idle(Instant::now(), Duration::ZERO);
-    assert_eq!(evicted, Evicted { dirs: 1, bytes: 21 });
+    let freed = f.store.evict_idle(Instant::now(), Duration::ZERO);
+    assert_eq!(freed, evicted(3, 21));
     assert_eq!(
         f.store.stats(),
         Stats {

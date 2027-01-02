@@ -17,8 +17,11 @@ fuse-svn \- lean, read-only FUSE filesystem for Subversion
 .RI [ DIR ]
 .RB [ \-\-idle
 .IR DURATION ]
+.RB [ \-\-cache\-dir
+.IR DIR ]
 .br
-.B fuse\-svn prune \-\-stale
+.B fuse\-svn erase
+.RI [ DIR ]
 .RB [ \-\-cache\-dir
 .IR DIR ]
 .SH DESCRIPTION
@@ -56,9 +59,20 @@ starts when the last open file of the directory is closed.
 Names, sizes and attributes stay visible, and the next read fetches the
 directory again.
 .PP
-Every mount has a private cache directory, which is deleted when the
-filesystem is unmounted.
-Several mounts of the same URL and revision do not affect each other.
+The cache stays on disk when the filesystem is unmounted.
+The next mount of the same location and revision takes it over, without the
+directories that have been idle for too long.
+Every mount also deletes other unused caches once they have been idle for the
+.B \-\-evict\-after
+of the mount they stem from; if that was
+.BR 0s ,
+they stay until pruned with
+.B \-\-idle
+or erased.
+Caches of crashed mounts are deleted instead of being reused.
+.PP
+Simultaneous mounts of the same URL and revision use separate caches and do not
+affect each other.
 .SH COMMANDS
 .TP
 .B mount
@@ -71,8 +85,10 @@ List the running mounts of the current user.
 Show usage figures of running mounts.
 .TP
 .B prune
-Free cached content of running mounts, or delete caches left behind by
-crashed ones.
+Free cached content that has not been used for a while.
+.TP
+.B erase
+Free all cached content.
 .PP
 Every command accepts
 .BR \-h ", " \-\-help .
@@ -93,7 +109,7 @@ Mount
 .I URL
 on
 .IR MOUNTPOINT .
-Caches left behind by crashed mounts in the same cache directory are deleted
+Unused caches in the same cache directory are reused or, if expired, deleted
 first.
 .TP
 .I URL
@@ -171,34 +187,46 @@ It is an error if no running mount contains it.
 .B \-\-json
 Print a JSON array with one element per mount.
 .SH PRUNE
-Free cached content of running mounts.
+Free cached content that has been idle for long enough, both of running mounts
+and in caches left behind by earlier ones, and print the number of files and
+bytes freed.
 Directories with open files are kept.
 Pruned content is fetched again on the next read.
 .TP
 .I DIR
-Only the mount containing this path, as a whole.
-Default: all running mounts.
+Only the running mount containing this path, as a whole.
+Default: all running mounts and all unused caches.
 It is an error if no running mount contains it.
 .TP
 .BI \-\-idle " DURATION"
-Only free directories not accessed for this long.
-Default:
-.BR 0s ,
-which frees everything not in use.
-.TP
-.B \-\-stale
-Delete the caches that crashed mounts left behind instead; running mounts are
-not touched.
-Cannot be combined with
-.I DIR
-or
-.BR \-\-idle .
+Free what has not been accessed for this long.
+An unused cache is freed as a whole, according to its latest access.
+Default: the
+.B \-\-evict\-after
+of each mount.
 .TP
 .BI \-\-cache\-dir " DIR"
-Cache directory to search with
-.BR \-\-stale .
+Where to look for unused caches.
 Default: as for
 .BR mount .
+Cannot be combined with the path of a mount.
+.SH ERASE
+Free all cached content, no matter how recently it was used, both of running
+mounts and in caches left behind by earlier ones, and print the number of files
+and bytes freed.
+Only directories with open files are kept, which is reported.
+Erased content is fetched again on the next read.
+.TP
+.I DIR
+Only the running mount containing this path, as a whole.
+Default: all running mounts and all unused caches.
+It is an error if no running mount contains it.
+.TP
+.BI \-\-cache\-dir " DIR"
+Where to look for unused caches.
+Default: as for
+.BR mount .
+Cannot be combined with the path of a mount.
 .SH ENVIRONMENT
 .TP
 .B FUSE_SVN_CACHE_DIR
@@ -213,9 +241,10 @@ or
 .I ~/.local/state/fuse\-svn
 if unset.
 .BR list ,
-.B stats
-and
+.BR stats ,
 .B prune
+and
+.B erase
 only find mounts that were started with the same directory.
 .TP
 .B RUST_LOG
@@ -234,11 +263,13 @@ Base of the default directory of the control sockets.
 .SH FILES
 .TP
 .I $XDG_CACHE_HOME/fuse\-svn/<id>/
-Private cache of one mount:
+Cache used by one mount at a time:
 .I content/
 holds the fetched files,
 .I lock
-is locked while the mount is running.
+is locked while a mount is using it, and
+.I state.json
+describes an unused cache.
 .TP
 .I $XDG_RUNTIME_DIR/fuse\-svn/<id>.sock
 Control socket of one mount, accessible only to the user running it.
@@ -269,8 +300,8 @@ umount /mnt/trunk            # macOS
 .fi
 .RE
 .PP
-Show the statistics of one mount, then free what was idle for a minute in all
-mounts:
+Show the statistics of one mount, then free everything that was idle for a
+minute:
 .PP
 .RS
 .nf
@@ -279,11 +310,11 @@ fuse\-svn prune \-\-idle 1m
 .fi
 .RE
 .PP
-Delete the caches of crashed mounts:
+Free all cached content:
 .PP
 .RS
 .nf
-fuse\-svn prune \-\-stale
+fuse\-svn erase
 .fi
 .RE
 .SH PLATFORMS

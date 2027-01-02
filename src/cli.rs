@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
-use fuse_svn::cache::StaleCaches;
+use fuse_svn::cache::Removed;
 use fuse_svn::content::{Evicted, Stats};
 use fuse_svn::control::MountStatus;
 
@@ -36,7 +36,25 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    Prune(PruneArgs),
+    /// Free cached content that has not been used for a while.
+    ///
+    /// Covers running mounts and caches left behind by earlier ones. Directories with open files
+    /// are kept. Freed content is fetched again when it is next read.
+    Prune {
+        #[command(flatten)]
+        target: CacheTarget,
+        /// Free what is idle for at least this long (default: the --evict-after of each mount).
+        #[arg(long, value_name = "DURATION", value_parser = humantime::parse_duration)]
+        idle: Option<Duration>,
+    },
+    /// Free all cached content, no matter how recently it was used.
+    ///
+    /// Covers running mounts and caches left behind by earlier ones. Only directories with open
+    /// files are kept. Erased content is fetched again when it is next read.
+    Erase {
+        #[command(flatten)]
+        target: CacheTarget,
+    },
 }
 
 /// Mount a Subversion URL as a lean, read-only filesystem.
@@ -78,22 +96,13 @@ pub struct MountArgs {
     pub allow_other: bool,
 }
 
-/// Free cached content of running mounts, or remove caches left behind by crashed ones.
-///
-/// Content of directories with open files is kept.
 #[derive(Args, Debug)]
-pub struct PruneArgs {
-    /// Only the mount containing this directory (default: all mounts).
+pub struct CacheTarget {
+    /// Only the running mount containing this directory (default: all mounts and unused caches).
     pub dir: Option<PathBuf>,
-    /// Only free directories idle for at least this long.
-    #[arg(long, value_name = "DURATION", default_value = "0s", value_parser = humantime::parse_duration)]
-    pub idle: Duration,
-    /// Remove the caches of crashed mounts instead.
-    #[arg(long, conflicts_with_all = ["dir", "idle"])]
-    pub stale: bool,
-    // No `env` here: clap would treat the variable as a given option and then demand --stale.
-    /// Cache directory to clean up [env: FUSE_SVN_CACHE_DIR].
-    #[arg(long, value_name = "DIR", requires = "stale")]
+    // No `env` here: clap would treat the variable as a given option that conflicts with DIR.
+    /// Where to look for unused caches [env: FUSE_SVN_CACHE_DIR].
+    #[arg(long, conflicts_with = "dir")]
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -128,6 +137,10 @@ fn uptime(started_at: u64, now: u64) -> String {
 
 fn directories(n: u64) -> String {
     format!("{n} {}", if n == 1 { "directory" } else { "directories" })
+}
+
+fn files(n: u64) -> String {
+    format!("{n} {}", if n == 1 { "file" } else { "files" })
 }
 
 /// Left-aligned columns separated by two spaces.
@@ -224,19 +237,22 @@ fn render_mount_stats(MountStatus { info, stats: s }: &MountStatus, now: u64) ->
 }
 
 pub fn render_evicted(evicted: &Evicted) -> String {
-    format!(
+    let freed = format!(
         "freed {}, {}",
-        directories(evicted.dirs),
+        files(evicted.files),
         human_bytes(evicted.bytes)
-    )
+    );
+    match evicted.dirs_in_use {
+        0 => freed,
+        n => format!("{freed} (kept {} with open files)", directories(n)),
+    }
 }
 
-pub fn render_stale(stale: &StaleCaches) -> String {
+pub fn render_removed(removed: &Removed) -> String {
     format!(
-        "removed {} stale {}, {}",
-        stale.caches,
-        if stale.caches == 1 { "cache" } else { "caches" },
-        human_bytes(stale.bytes)
+        "unused caches: freed {}, {}",
+        files(removed.files),
+        human_bytes(removed.bytes)
     )
 }
 
@@ -348,13 +364,24 @@ MOUNT POINT   URL                            REVISION  UPTIME  CACHED
     fn freed_content_is_summarised() {
         let evicted = Evicted {
             dirs: 2,
+            files: 12,
             bytes: 1024,
+            dirs_in_use: 0,
         };
-        assert_eq!(render_evicted(&evicted), "freed 2 directories, 1.0 KiB");
-        let stale = StaleCaches {
+        assert_eq!(render_evicted(&evicted), "freed 12 files, 1.0 KiB");
+        let in_use = Evicted {
+            dirs_in_use: 1,
+            ..evicted
+        };
+        assert_eq!(
+            render_evicted(&in_use),
+            "freed 12 files, 1.0 KiB (kept 1 directory with open files)"
+        );
+        let removed = Removed {
             caches: 1,
+            files: 1,
             bytes: 0,
         };
-        assert_eq!(render_stale(&stale), "removed 1 stale cache, 0 B");
+        assert_eq!(render_removed(&removed), "unused caches: freed 1 file, 0 B");
     }
 }

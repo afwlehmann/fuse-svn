@@ -58,9 +58,10 @@ pub struct MountStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Status,
-    /// Free the content of directories without open files that are idle for at least `idle`.
+    /// Free the content of directories without open files that are idle for at least `idle`, by
+    /// default for the idle time configured for the mount.
     Prune {
-        idle: Duration,
+        idle: Option<Duration>,
     },
 }
 
@@ -259,7 +260,7 @@ fn serve<B: SvnBackend>(
                 }
                 Ok(Some(Request::Prune { idle })) => {
                     scope.spawn(move || {
-                        let evicted = store.evict_idle(Instant::now(), idle);
+                        let evicted = store.prune(idle);
                         log_failure(respond(&client, &Response::Pruned(evicted)));
                     });
                     Ok(())
@@ -344,7 +345,7 @@ pub struct RunningMount {
 }
 
 impl RunningMount {
-    pub fn prune(&self, idle: Duration) -> Result<Evicted> {
+    pub fn prune(&self, idle: Option<Duration>) -> Result<Evicted> {
         let failed = || {
             format!(
                 "cannot prune the mount at {}",
@@ -509,7 +510,7 @@ mod tests {
         let line = json_line(&response).unwrap();
         assert_eq!(serde_json::from_slice::<Response>(&line).unwrap(), response);
         let request = Request::Prune {
-            idle: Duration::from_millis(1500),
+            idle: Some(Duration::from_millis(1500)),
         };
         let line = json_line(&request).unwrap();
         assert_eq!(serde_json::from_slice::<Request>(&line).unwrap(), request);

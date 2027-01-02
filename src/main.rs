@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use fuser::{Config, MountOption, Session};
 
-use cli::{Cli, Command, MountArgs, PruneArgs};
-use fuse_svn::cache::{self, MountCache};
+use cli::{CacheTarget, Cli, Command, MountArgs};
+use fuse_svn::cache::{self, Location, MountCache};
 use fuse_svn::content::{ContentStore, Reaper, Settings};
 use fuse_svn::control::{self, ControlServer, MountInfo, MountStatus, RunningMount};
 use fuse_svn::fs;
@@ -30,8 +30,8 @@ fn main() -> Result<()> {
         Command::Mount(args) => mount(args),
         Command::List { json } => show(None, json, cli::render_list),
         Command::Stats { dir, json } => show(dir.as_deref(), json, cli::render_stats),
-        Command::Prune(args) if args.stale => prune_stale(args.cache_dir),
-        Command::Prune(PruneArgs { dir, idle, .. }) => prune(dir.as_deref(), idle),
+        Command::Prune { target, idle } => free(target, idle),
+        Command::Erase { target } => free(target, Some(Duration::ZERO)),
     }
 }
 
@@ -93,25 +93,29 @@ fn mount(args: MountArgs) -> Result<()> {
     let tree = Arc::new(Tree::build(&entries, &specials, SystemTime::now()));
     tracing::info!("{} entries", entries.len());
 
-    // From here on a signal must not kill the process, or the cache would be left behind.
+    // From here on a signal must not kill the process, or the cache could not be reused.
     let (stop, stopped) = mpsc::channel();
     let ended = stop.clone();
     ctrlc::set_handler(move || {
         let _ = stop.send(());
     })?;
 
-    match cache::prune_stale(&cache_dir) {
-        Ok(stale) if stale.caches > 0 => tracing::info!("{}", cli::render_stale(&stale)),
+    let location = Location {
+        uuid: info.uuid,
+        relative_url: info.relative_url,
+        revision: info.revision,
+    };
+    // Before pruning, which might delete the cache as a whole.
+    let (cache, saved_dirs) = MountCache::open(&cache_dir, &location)?;
+    match cache::prune_unused(&cache_dir, None) {
+        Ok(removed) if removed.caches > 0 => tracing::info!("{}", cli::render_removed(&removed)),
         Ok(_) => {}
-        Err(e) => tracing::warn!("cannot remove stale caches: {e:#}"),
+        Err(e) => tracing::warn!("cannot prune unused caches: {e:#}"),
     }
-
-    // Locals are dropped in reverse order of declaration: session, control server, reaper,
-    // store and finally the cache directory.
-    let cache = MountCache::create(&cache_dir)?;
     let settings = Settings {
         batch_window: args.batch_window,
         max_batch_bytes: args.max_batch_bytes,
+        evict_after: args.evict_after,
     };
     let store = Arc::new(ContentStore::new(
         backend,
@@ -121,9 +125,11 @@ fn mount(args: MountArgs) -> Result<()> {
         cache.content_dir(),
         settings,
     )?);
-    let _reaper =
-        (!args.evict_after.is_zero()).then(|| Reaper::spawn(Arc::clone(&store), args.evict_after));
-    let _control;
+    store.restore(&saved_dirs);
+    let reused = store.stats();
+    if reused.files_cached > 0 {
+        tracing::info!("reusing {} cached files", reused.files_cached);
+    }
 
     let mut config = Config::default();
     config.mount_options = vec![
@@ -134,15 +140,6 @@ fn mount(args: MountArgs) -> Result<()> {
     if args.allow_other {
         config.acl = fuser::SessionACL::All;
     }
-    let filesystem = fs::SvnFs::new(Arc::clone(&store), ended);
-    let _session = Session::new(filesystem, &mountpoint, &config)
-        .with_context(|| format!("cannot mount on {}", mountpoint.display()))?
-        .spawn()?;
-    tracing::info!(
-        "mounted on {}; press Ctrl-C to unmount",
-        mountpoint.display()
-    );
-
     let mount_info = MountInfo {
         id: cache.id().to_owned(),
         pid: std::process::id(),
@@ -152,10 +149,52 @@ fn mount(args: MountArgs) -> Result<()> {
         cache_dir: cache.content_dir(),
         started_at: unix_now(),
     };
+    let result = serve(
+        &store,
+        mount_info,
+        &config,
+        args.evict_after,
+        ended,
+        &stopped,
+    );
+
+    // Nothing uses the store any more. Also after a failed mount, which may have reused a cache.
+    let saved_dirs = store.saved_dirs();
+    if !saved_dirs.is_empty()
+        && let Err(e) = cache.keep(location, args.evict_after, saved_dirs)
+    {
+        tracing::warn!("{e:#}");
+    }
+    result
+}
+
+/// Mounts the filesystem and serves it until it is unmounted or told to stop.
+fn serve<B: SvnBackend + 'static>(
+    store: &Arc<ContentStore<B>>,
+    info: MountInfo,
+    config: &Config,
+    evict_after: Duration,
+    ended: mpsc::Sender<()>,
+    stopped: &mpsc::Receiver<()>,
+) -> Result<()> {
+    // Locals are dropped in reverse order of declaration: session, control server, reaper.
+    let _reaper = (!evict_after.is_zero()).then(|| Reaper::spawn(Arc::clone(store), evict_after));
+    let _control;
+
+    let mountpoint = info.mountpoint.clone();
+    let filesystem = fs::SvnFs::new(Arc::clone(store), ended);
+    let _session = Session::new(filesystem, &mountpoint, config)
+        .with_context(|| format!("cannot mount on {}", mountpoint.display()))?
+        .spawn()?;
+    tracing::info!(
+        "mounted on {}; press Ctrl-C to unmount",
+        mountpoint.display()
+    );
+
     _control = control::runtime_dir()
-        .and_then(|dir| ControlServer::start(&dir, mount_info, Arc::clone(&store)))
+        .and_then(|dir| ControlServer::start(&dir, info, Arc::clone(store)))
         .inspect_err(|e| {
-            tracing::warn!("list, stats and prune will not see this mount: {e:#}");
+            tracing::warn!("other fuse-svn commands will not see this mount: {e:#}");
         })
         .ok();
 
@@ -196,11 +235,9 @@ fn show(
     Ok(())
 }
 
-fn prune(dir: Option<&Path>, idle: Duration) -> Result<()> {
-    let mounts = select_mounts(dir)?;
-    if mounts.is_empty() {
-        println!("{}", cli::NO_MOUNTS);
-    }
+/// Frees content that is idle for `idle`, by default for the idle time of each mount.
+fn free(target: CacheTarget, idle: Option<Duration>) -> Result<()> {
+    let mounts = select_mounts(target.dir.as_deref())?;
     let failed = mounts
         .iter()
         .filter(|m| {
@@ -215,15 +252,14 @@ fn prune(dir: Option<&Path>, idle: Duration) -> Result<()> {
             false
         })
         .count();
-    if failed > 0 {
-        bail!("could not prune {failed} of {} mounts", mounts.len());
+    if target.dir.is_none() {
+        let cache_dir = target.cache_dir.unwrap_or_else(default_cache_dir);
+        let removed = cache::prune_unused(&cache_dir, idle)?;
+        println!("{}", cli::render_removed(&removed));
     }
-    Ok(())
-}
-
-fn prune_stale(cache_dir: Option<PathBuf>) -> Result<()> {
-    let stale = cache::prune_stale(&cache_dir.unwrap_or_else(default_cache_dir))?;
-    println!("{}", cli::render_stale(&stale));
+    if failed > 0 {
+        bail!("failed for {failed} of {} mounts", mounts.len());
+    }
     Ok(())
 }
 

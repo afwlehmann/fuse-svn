@@ -29,9 +29,9 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 - `svn.rs` — `SvnBackend` trait + `SvnCli` (shells out to `svn`), XML parsers (pure, unit-tested).
 - `tree.rs` — immutable inode tree built from `svn list`; inode = index + 1, root = 1.
 - `content.rs` — `ContentStore`: per-directory fetch state machine, `plan()` (pure batching/escalation policy), cache on disk, handle table, usage `Stats`, `evict_idle`, `Reaper` thread.
-- `cache.rs` — `MountCache`: private, locked cache directory `<cache_dir>/<id>/` (`lock`, `content/`) of one mount; `prune_stale` deletes those of crashed mounts.
+- `cache.rs` — `MountCache`: locked cache directory `<cache_dir>/<id>/` (`lock`, `content/`, `state.json` while unused); `open` takes over an unused one of the same `Location` or creates one, `keep` leaves it to later mounts, `prune_unused` deletes expired ones and those of crashed mounts.
 - `control.rs` — one Unix socket per mount (`<runtime_dir>/<id>.sock`, JSON lines): `ControlServer` in the mount, `discover`/`find_mount`/`prune` for the CLI.
-- `cli.rs` — clap definitions of the subcommands `mount`, `list`, `stats`, `prune` and rendering of their output (pure, unit-tested); part of the binary, not the library.
+- `cli.rs` — clap definitions of the subcommands `mount`, `list`, `stats`, `prune`, `erase` and rendering of their output (pure, unit-tested); part of the binary, not the library.
 - `fs.rs` — `fuser::Filesystem` adapter (no logic beyond translation).
 - `main.rs` — wires the subcommands together. Library crate is `fuse_svn` (`lib.rs`) so `tests/` can use it.
 
@@ -39,11 +39,14 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 
 - The mounted revision is pinned; cached content is never invalidated, only evicted.
 - A directory is `Uncached → Fetching → Cached → Evicting → Uncached`; only the claiming thread fetches or evicts, others wait on the condvar. The store's lock is never held while `svn` runs or while cached files are deleted.
-- However a mount ends (signal, `umount`, `fusermount3 -u`), the process exits and removes its socket and cache: `Filesystem::destroy` wakes `main`.
+- However a mount ends (signal, `umount`, `fusermount3 -u`), the process exits and removes its socket and saves the state of its cache: `Filesystem::destroy` wakes `main`.
 - All repository access goes through `SvnBackend`; tests count `export` calls via a wrapper.
 - Eviction and `prune` never touch directories with open file handles, no matter how long they stay open. Idle time starts when the last handle is closed.
-- A cache directory belongs to exactly one mount, which holds its lock while running and deletes it on unmount. A free lock means the mount crashed.
-- Cached files are only deleted through the running mount (the CLI asks it over the control socket); the sole exception is stale caches.
+- A running mount holds the lock of its cache directory, which no other mount uses meanwhile. When it ends, the cache stays, described by `state.json` (location, idle time, last access per directory).
+- `state.json` only exists while no mount uses the cache, and is removed before its content changes. An unlocked cache without it stems from a crash: never reuse it, delete it.
+- Restored directories are checked for completeness (all files, type and size) before use. Idle time continues across mounts.
+- The cache of a running mount is only changed by that mount (the CLI asks it over the control socket). Others may only delete unused caches, holding their lock.
+- `prune` frees what has been idle for long enough, `erase` everything; both keep directories with open files and report files and bytes freed.
 - Control sockets are accessible to the owning user only.
 
 ## Home Manager module
@@ -65,6 +68,6 @@ Every change that affects behaviour, commands, options, defaults, platforms, lim
 
 - Hook manager: git-hooks.nix. CI: GitHub Actions, all commands through `nix develop -c` (see above).
 - The CLI is subcommands only; there is no `fuse-svn <URL> <MOUNTPOINT>` compatibility form.
-- Cache directories are per mount, not per URL and revision, so mounts of the same location never interfere; nothing is reused across mounts.
+- Cache directories are per mount, not per URL and revision, so simultaneous mounts of the same location never interfere. They are reused by later mounts of the same location and revision, not across revisions.
 - Logs go to stderr; stdout is reserved for command output (`--json`).
 - macOS uses fuser's `experimental-macos-nfs` feature (macOS 27+), no macFUSE.
